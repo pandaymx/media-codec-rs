@@ -14,3 +14,4 @@ android/build/
 android/media-codec/build/
 release-assets/
 android/local.properties
+web/pkg/

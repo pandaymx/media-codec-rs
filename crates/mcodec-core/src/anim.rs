@@ -1,13 +1,15 @@
 //! Animated image transcoding: `GIF` / `APNG` → animated `WebP` (per-frame + `libwebpmux`).
 //!
-//! Frame compositing (`dispose` handling) is performed by `image::codecs::{gif,png}`, each frame is
-//! encoded with `libwebp`, and all frames are assembled into a standard animated WebP container
-//! containing `ANMF` chunks. Frame cadence is preserved without dropping frames.
+//! Supports proportional SIMD downscaling, consecutive duplicate frame merging (`dedup_frames`),
+//! and frame-rate capping (`max_fps`) with merged frame durations.
 
 use std::io::Cursor;
 
-use image::{AnimationDecoder, Frame, ImageDecoder};
+use image::ImageDecoder;
+#[cfg(feature = "native")]
+use image::{AnimationDecoder, Frame, RgbaImage};
 
+#[cfg(feature = "native")]
 use crate::error::{CodecError, Result};
 use crate::sniff::{sniff, MediaKind};
 
@@ -20,11 +22,21 @@ pub struct AnimTranscodeOptions {
     pub lossless: bool,
     /// Maximum longest-edge dimension applied uniformly to all frames (never upscales).
     pub max_side: Option<u32>,
+    /// Optional frame-rate ceiling (`(0.0, 120.0]`); dropped frames merge their duration into the previous frame.
+    pub max_fps: Option<f32>,
+    /// Merge consecutive pixel-identical frames by summing their durations (default: `true`).
+    pub dedup_frames: bool,
 }
 
 impl Default for AnimTranscodeOptions {
     fn default() -> Self {
-        Self { quality: 70.0, lossless: false, max_side: None }
+        Self {
+            quality: 70.0,
+            lossless: false,
+            max_side: None,
+            max_fps: None,
+            dedup_frames: true,
+        }
     }
 }
 
@@ -38,11 +50,13 @@ pub fn is_animated_png(data: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(feature = "native")]
 /// Returns `true` if `data` is a supported animated input (`GIF` or `APNG`).
 pub fn can_transcode_anim(data: &[u8]) -> bool {
     matches!(sniff(data), MediaKind::Gif) || is_animated_png(data)
 }
 
+#[cfg(feature = "native")]
 /// Unified animated transcoding entrypoint (`GIF` or `APNG` → animated `WebP`).
 pub fn transcode_anim_to_webp(data: &[u8], opts: AnimTranscodeOptions) -> Result<Vec<u8>> {
     match sniff(data) {
@@ -55,6 +69,7 @@ pub fn transcode_anim_to_webp(data: &[u8], opts: AnimTranscodeOptions) -> Result
     }
 }
 
+#[cfg(feature = "native")]
 /// `GIF` → animated `WebP`.
 pub fn transcode_gif_to_webp(data: &[u8], opts: AnimTranscodeOptions) -> Result<Vec<u8>> {
     let kind = sniff(data);
@@ -75,6 +90,7 @@ pub fn transcode_gif_to_webp(data: &[u8], opts: AnimTranscodeOptions) -> Result<
     encode_anim_frames_to_webp(src_w, src_h, decoder.into_frames(), opts, "GIF")
 }
 
+#[cfg(feature = "native")]
 /// `APNG` → animated `WebP`.
 pub fn transcode_apng_to_webp(data: &[u8], opts: AnimTranscodeOptions) -> Result<Vec<u8>> {
     let kind = sniff(data);
@@ -106,6 +122,7 @@ pub fn transcode_apng_to_webp(data: &[u8], opts: AnimTranscodeOptions) -> Result
     encode_anim_frames_to_webp(src_w, src_h, apng.into_frames(), opts, "APNG")
 }
 
+#[cfg(feature = "native")]
 fn encode_anim_frames_to_webp(
     src_w: u32,
     src_h: u32,
@@ -113,19 +130,21 @@ fn encode_anim_frames_to_webp(
     opts: AnimTranscodeOptions,
     label: &str,
 ) -> Result<Vec<u8>> {
+    if opts.max_side == Some(0) {
+        return Err(CodecError::InvalidArg("max_side 不能为 0"));
+    }
+    if let Some(fps) = opts.max_fps {
+        if !fps.is_finite() || fps <= 0.0 || fps > 120.0 {
+            return Err(CodecError::InvalidArg("max_fps must be within (0, 120]"));
+        }
+    }
     let (dst_w, dst_h) = match opts.max_side {
-        Some(0) => {
-            return Err(CodecError::InvalidArg("max_side 不能为 0"));
-        }
-        Some(max_side) if src_w.max(src_h) > max_side => {
-            let scale = max_side as f64 / src_w.max(src_h) as f64;
-            (
-                ((src_w as f64 * scale).round() as u32).max(1),
-                ((src_h as f64 * scale).round() as u32).max(1),
-            )
-        }
-        _ => (src_w, src_h),
+        Some(max_side) => crate::resize::fit_max_side(src_w, src_h, max_side),
+        None => (src_w, src_h),
     };
+    let min_interval_ms = opts
+        .max_fps
+        .map(|fps| (1000.0 / fps).round().max(10.0) as i32);
 
     // SAFETY: FFI structs are POD numeric fields zero-initialized before libwebp *Init*.
     let mut enc_opts: libwebp_sys::WebPAnimEncoderOptions = unsafe { std::mem::zeroed() };
@@ -166,25 +185,13 @@ fn encode_anim_frames_to_webp(
 
         let mut timestamp_ms = 0i32;
         let mut frame_count = 0usize;
-        for frame in frames {
-            let frame: Frame =
-                frame.map_err(|e| CodecError::Backend(format!("{label} 帧解码失败: {e}")))?;
-            // `numer_denom_ms()` is already expressed in milliseconds.
-            let (delay_num, delay_den) = frame.delay().numer_denom_ms();
-            let delay_ms = (delay_num / delay_den.max(1)).clamp(10, 60_000) as i32;
-            let rgba = frame.buffer();
+        let mut pending: Option<(RgbaImage, i32)> = None;
 
-            let rgba = if (dst_w, dst_h) != (src_w, src_h) {
-                image::imageops::resize(
-                    rgba,
-                    dst_w,
-                    dst_h,
-                    image::imageops::FilterType::Triangle,
-                )
-            } else {
-                rgba.clone()
-            };
-
+        let flush_frame = |rgba: &RgbaImage,
+                           delay_ms: i32,
+                           ts: &mut i32,
+                           cnt: &mut usize|
+         -> Result<()> {
             let mut pic: libwebp_sys::WebPPicture = std::mem::zeroed();
             if libwebp_sys::WebPPictureInitInternal(
                 &mut pic,
@@ -203,7 +210,7 @@ fn encode_anim_frames_to_webp(
                 return Err(CodecError::Backend("帧数据导入失败".into()));
             }
 
-            let ok = libwebp_sys::WebPAnimEncoderAdd(guard.enc, &mut pic, timestamp_ms, &config);
+            let ok = libwebp_sys::WebPAnimEncoderAdd(guard.enc, &mut pic, *ts, &config);
             libwebp_sys::WebPPictureFree(&mut pic);
             if ok != 1 {
                 let err = libwebp_sys::WebPAnimEncoderGetError(guard.enc);
@@ -215,9 +222,44 @@ fn encode_anim_frames_to_webp(
                 };
                 return Err(CodecError::Backend(msg));
             }
+            *ts += delay_ms;
+            *cnt += 1;
+            Ok(())
+        };
 
-            timestamp_ms += delay_ms;
-            frame_count += 1;
+        for frame in frames {
+            let frame: Frame =
+                frame.map_err(|e| CodecError::Backend(format!("{label} 帧解码失败: {e}")))?;
+            let (delay_num, delay_den) = frame.delay().numer_denom_ms();
+            let delay_ms = (delay_num / delay_den.max(1)).clamp(10, 60_000) as i32;
+            let raw_rgba = frame.buffer();
+
+            let cur_rgba = if (dst_w, dst_h) != (src_w, src_h) {
+                crate::resize::resize_rgba(raw_rgba, dst_w, dst_h, false)?
+            } else {
+                raw_rgba.clone()
+            };
+
+            if let Some((prev_rgba, prev_delay)) = pending.as_mut() {
+                if opts.dedup_frames && prev_rgba.as_raw() == cur_rgba.as_raw() {
+                    *prev_delay = prev_delay.saturating_add(delay_ms);
+                    continue;
+                }
+                if let Some(min_ms) = min_interval_ms {
+                    if *prev_delay < min_ms {
+                        *prev_delay = prev_delay.saturating_add(delay_ms);
+                        continue;
+                    }
+                }
+                let (old_rgba, old_delay) = pending.replace((cur_rgba, delay_ms)).unwrap();
+                flush_frame(&old_rgba, old_delay, &mut timestamp_ms, &mut frame_count)?;
+            } else {
+                pending = Some((cur_rgba, delay_ms));
+            }
+        }
+
+        if let Some((last_rgba, last_delay)) = pending {
+            flush_frame(&last_rgba, last_delay, &mut timestamp_ms, &mut frame_count)?;
         }
 
         if frame_count == 0 {
@@ -254,10 +296,12 @@ fn encode_anim_frames_to_webp(
     }
 }
 
+#[cfg(feature = "native")]
 struct AnimEncoderGuard {
     enc: *mut libwebp_sys::WebPAnimEncoder,
 }
 
+#[cfg(feature = "native")]
 impl Drop for AnimEncoderGuard {
     fn drop(&mut self) {
         if !self.enc.is_null() {
@@ -267,10 +311,14 @@ impl Drop for AnimEncoderGuard {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native"))]
 mod tests {
     use super::*;
     use image::{Rgba, RgbaImage};
+
+    fn count_anmf_chunks(webp: &[u8]) -> usize {
+        webp.windows(4).filter(|w| *w == b"ANMF").count()
+    }
 
     fn mock_animated_gif(w: u32, h: u32, frames: u32, delay_ms: u32) -> Vec<u8> {
         let mut buf = Cursor::new(Vec::new());
@@ -295,6 +343,26 @@ mod tests {
         buf.into_inner()
     }
 
+    fn mock_gif_with_duplicates(w: u32, h: u32) -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut buf);
+            let frame_a = RgbaImage::from_fn(w, h, |x, y| Rgba([x as u8, y as u8, 40, 255]));
+            let frame_b = RgbaImage::from_fn(w, h, |x, y| Rgba([255 - x as u8, y as u8, 200, 255]));
+            for f in [&frame_a, &frame_a, &frame_a, &frame_b, &frame_b] {
+                encoder
+                    .encode_frame(Frame::from_parts(
+                        f.clone(),
+                        0,
+                        0,
+                        image::Delay::from_numer_denom_ms(50, 1),
+                    ))
+                    .unwrap();
+            }
+        }
+        buf.into_inner()
+    }
+
     fn mock_apng(w: u32, h: u32, frames: u32) -> Vec<u8> {
         let mut out = Vec::new();
         {
@@ -302,7 +370,7 @@ mod tests {
             enc.set_color(png::ColorType::Rgba);
             enc.set_depth(png::BitDepth::Eight);
             enc.set_animated(frames, 0).unwrap();
-            enc.set_frame_delay(1, 10).unwrap(); // 100ms per frame
+            enc.set_frame_delay(1, 10).unwrap();
             let mut writer = enc.write_header().unwrap();
             for i in 0..frames {
                 let mut rgba = Vec::with_capacity((w * h * 4) as usize);
@@ -331,6 +399,44 @@ mod tests {
         assert_eq!(&webp[8..12], b"WEBP");
         assert!(webp.windows(4).any(|w| w == b"ANMF"));
         assert!(webp.len() < gif.len());
+    }
+
+    #[test]
+    fn dedup_frames_merges_identical_consecutive_frames() {
+        let gif = mock_gif_with_duplicates(64, 64);
+        let dedup = transcode_gif_to_webp(
+            &gif,
+            AnimTranscodeOptions { dedup_frames: true, ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(count_anmf_chunks(&dedup), 2, "5 frames (A,A,A,B,B) should merge to 2 ANMF");
+    }
+
+    #[test]
+    fn max_fps_caps_frame_rate_and_rejects_invalid() {
+        let gif = mock_animated_gif(64, 64, 10, 50); // 20 fps
+        let full = transcode_gif_to_webp(
+            &gif,
+            AnimTranscodeOptions { max_fps: None, dedup_frames: false, ..Default::default() },
+        )
+        .unwrap();
+        let capped = transcode_gif_to_webp(
+            &gif,
+            AnimTranscodeOptions { max_fps: Some(5.0), dedup_frames: false, ..Default::default() },
+        )
+        .unwrap();
+        assert!(count_anmf_chunks(&capped) < count_anmf_chunks(&full));
+
+        assert!(transcode_gif_to_webp(
+            &gif,
+            AnimTranscodeOptions { max_fps: Some(0.0), ..Default::default() },
+        )
+        .is_err());
+        assert!(transcode_gif_to_webp(
+            &gif,
+            AnimTranscodeOptions { max_fps: Some(200.0), ..Default::default() },
+        )
+        .is_err());
     }
 
     #[test]

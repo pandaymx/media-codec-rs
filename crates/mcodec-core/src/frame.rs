@@ -104,7 +104,15 @@ pub fn compress_auto(level: u8, src: &[u8], dict: Option<&[u8]>) -> Result<Vec<u
     if sniff(src).is_incompressible() {
         return compress(Codec::Store, 0, src, None);
     }
-    compress(Codec::Zstd, level, src, dict)
+    #[cfg(feature = "native")]
+    {
+        compress(Codec::Zstd, level, src, dict)
+    }
+    #[cfg(not(feature = "native"))]
+    {
+        let _ = dict;
+        compress(Codec::Brotli, level, src, None)
+    }
 }
 
 /// 带帧解压 (统一入口)。`dict` 为压缩时使用的同一份字典, 无字典传 `None`。

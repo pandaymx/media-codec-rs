@@ -1,6 +1,6 @@
 [package]
 name = "mcodec-core"
-description = "Cross-platform Rust media & data compression core: unified Zstd/LZ4/Deflate framing, media sniffing, dictionary compression, WebP/AVIF/JPEG/quantized-PNG transcoding with EXIF auto-orient & strip, GIF/APNG animated WebP, Motion Photo, blur, palette & ThumbHash."
+description = "Cross-platform Rust media & data compression core: unified Zstd/LZ4/Deflate/Brotli framing & chunked streaming, media sniffing, dictionary compression, SIMD resize, ICC-to-sRGB, WebP/AVIF/JPEG/dithered-PNG with SSIMULACRA2 auto-quality, GIF/APNG animated WebP, Motion Photo, blur, palette, smart crop & ThumbHash."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,14 +8,22 @@ publish.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+default = ["native"]
+native = ["dep:zstd", "dep:lz4", "dep:webp", "dep:libwebp-sys"]
+
 [dependencies]
 thiserror = { workspace = true }
 crc32fast = { workspace = true }
-zstd = { workspace = true }
-lz4 = { workspace = true }
+zstd = { workspace = true, optional = true }
+lz4 = { workspace = true, optional = true }
 flate2 = { workspace = true }
+brotli = { workspace = true }
 image = { workspace = true }
 png = { workspace = true }
 color_quant = { workspace = true }
-webp = { workspace = true }
-libwebp-sys = { workspace = true }
+fast_image_resize = { workspace = true }
+moxcms = { workspace = true }
+ssimulacra2 = { workspace = true }
+webp = { workspace = true, optional = true }
+libwebp-sys = { workspace = true, optional = true }

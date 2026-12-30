@@ -34,3 +34,17 @@ jobs:
       - name: Build JVM JAR and run JNI smoke test
         working-directory: java
         run: ../android/gradlew build smoke --no-daemon
+
+  wasm-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust (wasm32-unknown-unknown)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Check pure-Rust WASM build
+        run: cargo check -p mcodec-wasm --target wasm32-unknown-unknown --release

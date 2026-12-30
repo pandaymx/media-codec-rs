@@ -247,6 +247,58 @@ pub unsafe extern "C" fn mcodec_transcode_image(
     }
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mcodec_transcode_image_ex(
+    src: *const u8,
+    src_len: usize,
+    format: c_int,
+    quality: f32,
+    lossless: c_int,
+    max_side: u32,
+    target_kb: u32,
+    auto_orient: c_int,
+    convert_icc: c_int,
+    min_ssim: f32,
+    png_colors: u16,
+    png_dither: f32,
+    avif_speed: u8,
+    dst: *mut u8,
+    dst_cap: usize,
+    out_len: *mut usize,
+) -> c_int {
+    unsafe {
+        if src.is_null() || dst.is_null() || out_len.is_null() || src_len == 0 {
+            return err::INVALID_ARG;
+        }
+        let fmt_id = match u8::try_from(format) {
+            Ok(id) => id,
+            Err(_) => return err::INVALID_CODEC,
+        };
+        let fmt = match OutputFormat::from_id(fmt_id) {
+            Ok(f) => f,
+            Err(e) => return error_code(&e),
+        };
+        let src_slice = std::slice::from_raw_parts(src, src_len);
+        let opts = TranscodeOptions {
+            format: fmt,
+            quality,
+            lossless: lossless != 0,
+            max_side: if max_side == 0 { None } else { Some(max_side) },
+            target_kb: if target_kb == 0 { None } else { Some(target_kb) },
+            auto_orient: auto_orient != 0,
+            convert_icc_to_srgb: convert_icc != 0,
+            avif_speed: if avif_speed == 0 { 6 } else { avif_speed },
+            png_colors: if png_colors == 0 { 256 } else { png_colors },
+            png_dither,
+            min_ssim: if min_ssim > 0.0 { Some(min_ssim) } else { None },
+        };
+        match mcodec_core::transcode_image(src_slice, opts) {
+            Ok(out) => write_output(&out, dst, dst_cap, out_len),
+            Err(e) => error_code(&e),
+        }
+    }
+}
+
 /// Transcode animated `GIF` or `APNG` into animated `WebP`.
 ///
 /// # Safety
@@ -263,6 +315,29 @@ pub unsafe extern "C" fn mcodec_transcode_anim_to_webp(
     out_len: *mut usize,
 ) -> c_int {
     unsafe {
+        mcodec_transcode_anim_to_webp_ex(
+            src, src_len, quality, lossless, max_side, 0.0, dst, dst_cap, out_len,
+        )
+    }
+}
+
+/// Extended animated `GIF`/`APNG` → animated `WebP` transcoding with optional FPS cap.
+///
+/// # Safety
+/// `src`, `dst`, and `out_len` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mcodec_transcode_anim_to_webp_ex(
+    src: *const u8,
+    src_len: usize,
+    quality: f32,
+    lossless: c_int,
+    max_side: u32,
+    max_fps: f32,
+    dst: *mut u8,
+    dst_cap: usize,
+    out_len: *mut usize,
+) -> c_int {
+    unsafe {
         if src.is_null() || dst.is_null() || out_len.is_null() || src_len == 0 {
             return err::INVALID_ARG;
         }
@@ -271,9 +346,155 @@ pub unsafe extern "C" fn mcodec_transcode_anim_to_webp(
             quality,
             lossless: lossless != 0,
             max_side: if max_side == 0 { None } else { Some(max_side) },
+            max_fps: if max_fps > 0.0 { Some(max_fps) } else { None },
+            dedup_frames: true,
         };
         match mcodec_core::transcode_anim_to_webp(src_slice, opts) {
             Ok(out) => write_output(&out, dst, dst_cap, out_len),
+            Err(e) => error_code(&e),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct McFocalPoint {
+    pub focus_x: f32,
+    pub focus_y: f32,
+    pub is_portrait_subject: i32,
+    pub confidence: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct McCropRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub bias_x: f32,
+    pub bias_y: f32,
+}
+
+/// Extract smart visual focal point from an encoded image.
+///
+/// # Safety
+/// `src` and `out_focal` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mcodec_extract_focal_point(
+    src: *const u8,
+    src_len: usize,
+    out_focal: *mut McFocalPoint,
+) -> c_int {
+    unsafe {
+        if src.is_null() || out_focal.is_null() || src_len == 0 {
+            return err::INVALID_ARG;
+        }
+        let src_slice = std::slice::from_raw_parts(src, src_len);
+        match mcodec_core::extract_focal_point(src_slice) {
+            Ok(f) => {
+                *out_focal = McFocalPoint {
+                    focus_x: f.focus_x,
+                    focus_y: f.focus_y,
+                    is_portrait_subject: if f.is_portrait_subject { 1 } else { 0 },
+                    confidence: f.confidence,
+                };
+                err::OK
+            }
+            Err(e) => error_code(&e),
+        }
+    }
+}
+
+/// Smart-crop an image to `aspect_ratio` (`width / height`) and encode into `format`.
+///
+/// # Safety
+/// `src`, `dst`, and `out_len` must be valid pointers (`out_rect` may be null).
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mcodec_smart_crop_image(
+    src: *const u8,
+    src_len: usize,
+    aspect_ratio: f32,
+    format: c_int,
+    quality: f32,
+    lossless: c_int,
+    max_side: u32,
+    target_kb: u32,
+    out_rect: *mut McCropRect,
+    dst: *mut u8,
+    dst_cap: usize,
+    out_len: *mut usize,
+) -> c_int {
+    unsafe {
+        if src.is_null() || dst.is_null() || out_len.is_null() || src_len == 0 {
+            return err::INVALID_ARG;
+        }
+        let fmt_id = match u8::try_from(format) {
+            Ok(id) => id,
+            Err(_) => return err::INVALID_CODEC,
+        };
+        let fmt = match OutputFormat::from_id(fmt_id) {
+            Ok(f) => f,
+            Err(e) => return error_code(&e),
+        };
+        let src_slice = std::slice::from_raw_parts(src, src_len);
+        let opts = TranscodeOptions {
+            format: fmt,
+            quality,
+            lossless: lossless != 0,
+            max_side: if max_side == 0 { None } else { Some(max_side) },
+            target_kb: if target_kb == 0 { None } else { Some(target_kb) },
+            ..TranscodeOptions::default()
+        };
+        match mcodec_core::smart_crop_image(src_slice, aspect_ratio, opts) {
+            Ok((bytes, _focal, rect)) => {
+                let rc = write_output(&bytes, dst, dst_cap, out_len);
+                if rc == err::OK && !out_rect.is_null() {
+                    *out_rect = McCropRect {
+                        x: rect.x,
+                        y: rect.y,
+                        width: rect.width,
+                        height: rect.height,
+                        bias_x: rect.bias_x,
+                        bias_y: rect.bias_y,
+                    };
+                }
+                rc
+            }
+            Err(e) => error_code(&e),
+        }
+    }
+}
+
+/// Compute perceptual `SSIMULACRA2` score between two encoded images.
+///
+/// # Safety
+/// `ref_src`, `cand_src`, and `out_score` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mcodec_perceptual_score(
+    ref_src: *const u8,
+    ref_len: usize,
+    cand_src: *const u8,
+    cand_len: usize,
+    out_score: *mut f64,
+) -> c_int {
+    unsafe {
+        if ref_src.is_null()
+            || cand_src.is_null()
+            || out_score.is_null()
+            || ref_len == 0
+            || cand_len == 0
+        {
+            return err::INVALID_ARG;
+        }
+        let r = std::slice::from_raw_parts(ref_src, ref_len);
+        let c = std::slice::from_raw_parts(cand_src, cand_len);
+        match mcodec_core::perceptual_score_bytes(r, c) {
+            Ok(s) => {
+                *out_score = s;
+                err::OK
+            }
             Err(e) => error_code(&e),
         }
     }
@@ -573,5 +794,119 @@ mod tests {
             err::OK
         );
         assert_eq!(&webp_buf[8..12], b"WEBP");
+    }
+
+    #[test]
+    fn ffi_v110_brotli_ex_crop_and_score() {
+        let text = b"media-codec-rs brotli ffi payload ".repeat(200);
+        let mut dst = vec![0u8; mcodec_core::compress_bound(Codec::Brotli, text.len())];
+        let mut out_len = 0usize;
+        assert_eq!(
+            unsafe {
+                mcodec_compress(
+                    text.as_ptr(),
+                    text.len(),
+                    4,
+                    6,
+                    std::ptr::null(),
+                    0,
+                    dst.as_mut_ptr(),
+                    dst.len(),
+                    &mut out_len,
+                )
+            },
+            err::OK
+        );
+        dst.truncate(out_len);
+        let mut back = vec![0u8; text.len()];
+        let mut back_len = 0usize;
+        assert_eq!(
+            unsafe {
+                mcodec_decompress(
+                    dst.as_ptr(),
+                    dst.len(),
+                    std::ptr::null(),
+                    0,
+                    back.as_mut_ptr(),
+                    back.len(),
+                    &mut back_len,
+                )
+            },
+            err::OK
+        );
+        assert_eq!(&back[..back_len], text.as_slice());
+
+        let img = sample_webp();
+        let mut out = vec![0u8; 64 * 1024];
+        let mut enc_len = 0usize;
+        assert_eq!(
+            unsafe {
+                mcodec_transcode_image_ex(
+                    img.as_ptr(),
+                    img.len(),
+                    2, // JPEG
+                    80.0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    1,
+                    70.0,
+                    256,
+                    0.75,
+                    6,
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut enc_len,
+                )
+            },
+            err::OK
+        );
+
+        let mut score = 0.0f64;
+        assert_eq!(
+            unsafe {
+                mcodec_perceptual_score(
+                    img.as_ptr(),
+                    img.len(),
+                    out.as_ptr(),
+                    enc_len,
+                    &mut score,
+                )
+            },
+            err::OK
+        );
+        assert!(score > 65.0, "score={score}");
+
+        let mut focal = McFocalPoint::default();
+        assert_eq!(
+            unsafe { mcodec_extract_focal_point(img.as_ptr(), img.len(), &mut focal) },
+            err::OK
+        );
+        assert!((0.0..=1.0).contains(&focal.focus_x));
+
+        let mut rect = McCropRect::default();
+        let mut crop_len = 0usize;
+        assert_eq!(
+            unsafe {
+                mcodec_smart_crop_image(
+                    img.as_ptr(),
+                    img.len(),
+                    1.0,
+                    0,
+                    80.0,
+                    0,
+                    32,
+                    0,
+                    &mut rect,
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut crop_len,
+                )
+            },
+            err::OK
+        );
+        assert_eq!(rect.width, rect.height);
+        assert!(crop_len > 12);
     }
 }

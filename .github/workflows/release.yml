@@ -7,16 +7,55 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version without leading v (e.g. 1.0.0)'
+        description: 'Release version without leading v (e.g. 1.1.0)'
         required: false
-        default: '1.0.0'
+        default: '1.1.0'
 
 permissions:
   contents: write
   packages: write
 
 jobs:
-  build-and-release:
+  build-desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            plat: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            plat: linux-aarch64
+            target: aarch64-unknown-linux-gnu
+          - os: macos-latest
+            plat: macos-aarch64
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            plat: windows-x86_64
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build native libs & CLI (${{ matrix.plat }})
+        shell: bash
+        run: ./scripts/build-desktop.sh --target "${{ matrix.target }}"
+
+      - name: Upload desktop artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.plat }}
+          path: dist/desktop/${{ matrix.plat }}/*
+          if-no-files-found: error
+
+  release:
+    needs: [build-desktop]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -29,11 +68,25 @@ jobs:
             TAG="${GITHUB_REF#refs/tags/}"
             VER="${TAG#v}"
           else
-            VER="${{ inputs.version || '1.0.0' }}"
+            VER="${{ inputs.version || '1.1.0' }}"
             TAG="v${VER}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Download all desktop artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/desktop
+          pattern: desktop-*
+
+      - name: Flatten downloaded artifact directories
+        run: |
+          for d in dist/desktop/desktop-*; do
+            plat="${d#dist/desktop/desktop-}"
+            mv "$d" "dist/desktop/${plat}"
+          done
+          find dist/desktop -type f | sort
 
       - name: Setup Rust (with Android targets)
         uses: dtolnay/rust-toolchain@stable
@@ -58,15 +111,14 @@ jobs:
       - name: Run Rust workspace tests
         run: cargo test --workspace
 
-      - name: Build Linux x86_64 native libs & CLI
-        run: ./scripts/build-desktop.sh
-
       - name: Build Android 16KB JNI libs
         run: ./scripts/build-android.sh --ndk "$ANDROID_NDK_HOME" --abi arm64-v8a,x86_64
 
-      - name: Build & smoke-test JVM JAR
+      - name: Build Fat Multi-Platform JVM JAR & run embedded JNI smoke test
         working-directory: java
-        run: ../android/gradlew build smoke -PmcodecVersion="${{ steps.ver.outputs.version }}" --no-daemon
+        run: |
+          ../android/gradlew build -PmcodecVersion="${{ steps.ver.outputs.version }}" --no-daemon
+          java -cp "build/libs/media-codec-${{ steps.ver.outputs.version }}.jar:build/classes/java/test" Main
 
       - name: Build Android Release AAR
         working-directory: android
@@ -89,17 +141,35 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./gradlew :media-codec:publishReleasePublicationToGitHubPackagesRepository --no-daemon
 
-      - name: Stage release assets
+      - name: Stage multi-platform release assets
         run: |
           VER="${{ steps.ver.outputs.version }}"
           mkdir -p release-assets
           cp "java/build/libs/media-codec-${VER}.jar" "release-assets/"
           cp "android/media-codec/build/outputs/aar/media-codec-release.aar" "release-assets/media-codec-android-${VER}.aar"
+          cp "crates/mcodec-ffi/include/mcodec.h" "release-assets/mcodec.h"
+
+          # Linux x86_64
           cp "dist/desktop/linux-x86_64/mcodec" "release-assets/mcodec-linux-x86_64"
           cp "dist/desktop/linux-x86_64/libmcodec.so" "release-assets/libmcodec-linux-x86_64.so"
           cp "dist/desktop/linux-x86_64/libmcodec.a" "release-assets/libmcodec-linux-x86_64.a"
-          cp "crates/mcodec-ffi/include/mcodec.h" "release-assets/mcodec.h"
-          ls -la release-assets/
+
+          # Linux aarch64
+          cp "dist/desktop/linux-aarch64/mcodec" "release-assets/mcodec-linux-aarch64"
+          cp "dist/desktop/linux-aarch64/libmcodec.so" "release-assets/libmcodec-linux-aarch64.so"
+          cp "dist/desktop/linux-aarch64/libmcodec.a" "release-assets/libmcodec-linux-aarch64.a"
+
+          # macOS aarch64
+          cp "dist/desktop/macos-aarch64/mcodec" "release-assets/mcodec-macos-aarch64"
+          cp "dist/desktop/macos-aarch64/libmcodec.dylib" "release-assets/libmcodec-macos-aarch64.dylib"
+          cp "dist/desktop/macos-aarch64/libmcodec.a" "release-assets/libmcodec-macos-aarch64.a"
+
+          # Windows x86_64
+          cp "dist/desktop/windows-x86_64/mcodec.exe" "release-assets/mcodec-windows-x86_64.exe"
+          cp "dist/desktop/windows-x86_64/mcodec.dll" "release-assets/mcodec-windows-x86_64.dll"
+          cp "dist/desktop/windows-x86_64/mcodec.dll.lib" "release-assets/mcodec-windows-x86_64.dll.lib"
+
+          ls -lh release-assets/
 
       - name: Create / Update GitHub Release
         env:
@@ -114,9 +184,16 @@ jobs:
               --title "media-codec-rs ${TAG}" \
               --notes "Multi-platform release of **media-codec-rs ${TAG}** (MIT + NO CLAUDE License / MITNC-1.0).
 
+          ### Highlights in v1.1.0
+          - **Image Quality & Color**: ICC → sRGB (\`moxcms\`), \`SSIMULACRA2\` perceptual scoring & auto-quality (\`--min-ssim\`), decompression bomb limits, BMP/TIFF inputs.
+          - **PNG & Resize**: Auto-reduced lossless PNG (1/2/4/8-bit indexed + Grayscale/RGB/RGBA + multi-filter), Floyd-Steinberg dithering for quantized PNG, SIMD resizing (\`fast_image_resize\`).
+          - **Data & Streaming**: Pure-Rust \`Brotli\` codec (\`codec=4\`), chunked \`MCS1\` streaming format (\`--stream\`).
+          - **Smart Crop & Anim**: \`mcodec crop\` focal-point export across CLI/C ABI/JNI, GIF/APNG duplicate frame merging & \`--max-fps\`.
+          - **Batch CLI & WASM**: Multithreaded directory batching (\`-j / --jobs\`, \`--dry-run\`, \`--json\`), pure-Rust \`mcodec-wasm\` & live GitHub Pages Playground.
+
           ### Artifacts
-          - **JVM JAR** (with embedded \`linux-x86_64\` JNI native lib): \`io.github.pandaymx:media-codec:${VER}\`
+          - **Fat Multi-Platform JVM JAR** (\`linux-x86_64\`, \`linux-aarch64\`, \`macos-aarch64\`, \`windows-x86_64\`): \`io.github.pandaymx:media-codec:${VER}\`
           - **Android AAR** (16 KB page size aligned \`arm64-v8a\` + \`x86_64\`): \`io.github.pandaymx:media-codec-android:${VER}\`
-          - **C ABI**: \`libmcodec-linux-x86_64.so\`, \`libmcodec-linux-x86_64.a\`, \`mcodec.h\`
-          - **CLI**: \`mcodec-linux-x86_64\`"
+          - **C ABI & CLI**: \`linux-x86_64\`, \`linux-aarch64\`, \`macos-aarch64\`, \`windows-x86_64\` + \`mcodec.h\`
+          - **Live Playground**: https://pandaymx.github.io/media-codec-rs/"
           fi

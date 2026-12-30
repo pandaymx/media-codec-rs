@@ -103,6 +103,23 @@ public class Main {
         byte[] previewWebp = MediaCodec.decodeThumbHashToWebp(thumbHash, 80);
         check("thumbhash preview", MediaCodec.sniff(previewWebp) == MediaCodec.KIND_WEBP);
 
+        // 8. v1.1.0: Brotli, transcodeImageEx (minSsim), smartCrop, perceptualScore
+        byte[] brotli = MediaCodec.compress(text, MediaCodec.CODEC_BROTLI, 6);
+        check("brotli roundtrip", Arrays.equals(text, MediaCodec.decompress(brotli)));
+
+        byte[] ssimWebp = MediaCodec.transcodeImageEx(
+                pngData, MediaCodec.FMT_WEBP, 80f, false, 0, 0, true, true, 80f, 256, 0.75f, 6);
+        check("transcodeImageEx minSsim WebP", MediaCodec.sniff(ssimWebp) == MediaCodec.KIND_WEBP);
+
+        double score = MediaCodec.perceptualScore(pngData, ssimWebp);
+        check("perceptualScore >= 79", score >= 79.0);
+
+        MediaCodec.FocalPointResult focal = MediaCodec.extractFocalPoint(jpegData);
+        check("focal point bounds", focal.focusX >= 0f && focal.focusX <= 1f && focal.focusY >= 0f && focal.focusY <= 1f);
+
+        byte[] cropped = MediaCodec.smartCropImage(jpegData, 1.0f, MediaCodec.FMT_WEBP, 80f, false, 48, 0);
+        check("smartCrop WebP", MediaCodec.sniff(cropped) == MediaCodec.KIND_WEBP);
+
         System.out.println("ALL JAVA SMOKE TESTS PASSED");
     }
 

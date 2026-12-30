@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>media-codec-rs — Local WebAssembly Playground</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo-dot"></div>
+      <div>
+        <h1>media-codec-rs</h1>
+        <p class="subtitle" data-i18n="subtitle">纯本地 WebAssembly 图像压缩、智能裁切与画质评估实验室</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <span class="privacy-badge" data-i18n="privacy">100% 本地 WASM · 零上传</span>
+      <button id="langToggle" class="btn btn-ghost" type="button">EN</button>
+      <a class="btn btn-ghost" href="https://github.com/pandaymx/media-codec-rs" target="_blank" rel="noreferrer">GitHub</a>
+      <a class="btn btn-primary" href="https://github.com/pandaymx/media-codec-rs/releases" target="_blank" rel="noreferrer" data-i18n="releases">下载 Releases</a>
+    </div>
+  </header>
+
+  <main class="layout">
+    <aside class="panel controls-panel">
+      <section class="group">
+        <label class="group-title" data-i18n="sourceLabel">输入图片</label>
+        <div id="dropZone" class="drop-zone">
+          <input id="fileInput" type="file" accept="image/png,image/jpeg,image/webp,image/bmp,image/tiff" hidden>
+          <p data-i18n="dropHint">拖拽或点击选择 PNG / JPEG / WebP / BMP / TIFF</p>
+        </div>
+        <div class="sample-row">
+          <button class="chip" data-sample="gradient" type="button" data-i18n="sampleGradient">渐变透明卡片</button>
+          <button class="chip" data-sample="portrait" type="button" data-i18n="samplePortrait">暖色人像构图</button>
+          <button class="chip" data-sample="landscape" type="button" data-i18n="sampleLandscape">高细节风景</button>
+        </div>
+      </section>
+
+      <section class="group">
+        <div class="tabs" role="tablist">
+          <button class="tab active" data-mode="compress" type="button" data-i18n="modeCompress">压缩转码</button>
+          <button class="tab" data-mode="crop" type="button" data-i18n="modeCrop">智能裁切</button>
+          <button class="tab" data-mode="blur" type="button" data-i18n="modeBlur">隐私打码</button>
+        </div>
+      </section>
+
+      <div id="encodeControls">
+        <section class="group">
+          <label class="field">
+            <span data-i18n="formatLabel">输出格式</span>
+            <select id="formatSelect">
+              <option value="avif">AVIF (AV1)</option>
+              <option value="jpeg" selected>JPEG</option>
+              <option value="png-quant">PNG (Quantized + Dither)</option>
+              <option value="png-lossless">PNG (Lossless Auto-Reduce)</option>
+              <option value="webp-lossless">WebP (Lossless)</option>
+            </select>
+          </label>
+
+          <label class="field" id="budgetRow">
+            <span data-i18n="budgetLabel">压缩策略</span>
+            <select id="budgetMode">
+              <option value="quality" data-i18n="budgetQuality">固定画质 (Quality)</option>
+              <option value="target_kb" data-i18n="budgetTargetKb">目标体积 (Target KB)</option>
+              <option value="min_ssim" data-i18n="budgetMinSsim">感知画质 (Min SSIMULACRA2)</option>
+            </select>
+          </label>
+
+          <label class="field" id="qualityRow">
+            <span><span data-i18n="qualityLabel">画质</span> <strong id="qualityVal">80</strong></span>
+            <input id="qualityInput" type="range" min="10" max="100" value="80">
+          </label>
+
+          <label class="field hidden" id="targetKbRow">
+            <span data-i18n="targetKbLabel">目标上限 (KiB)</span>
+            <input id="targetKbInput" type="number" min="4" max="20480" value="64">
+          </label>
+
+          <label class="field hidden" id="minSsimRow">
+            <span><span>SSIMULACRA2</span> <strong id="minSsimVal">78</strong></span>
+            <input id="minSsimInput" type="range" min="45" max="95" value="78">
+          </label>
+
+          <label class="field">
+            <span data-i18n="maxSideLabel">最长边上限 (0 = 原图)</span>
+            <input id="maxSideInput" type="number" min="0" max="8192" step="16" value="0">
+          </label>
+
+          <div id="pngExtras" class="hidden">
+            <label class="field">
+              <span><span data-i18n="pngColorsLabel">调色板色数</span> <strong id="pngColorsVal">128</strong></span>
+              <input id="pngColorsInput" type="range" min="4" max="256" step="4" value="128">
+            </label>
+            <label class="field">
+              <span><span data-i18n="pngDitherLabel">Floyd-Steinberg 抖动</span> <strong id="pngDitherVal">0.75</strong></span>
+              <input id="pngDitherInput" type="range" min="0" max="1" step="0.05" value="0.75">
+            </label>
+          </div>
+
+          <div id="avifExtras" class="hidden">
+            <label class="field">
+              <span><span data-i18n="avifSpeedLabel">AVIF 编码速度 (1=最小, 10=最快)</span> <strong id="avifSpeedVal">7</strong></span>
+              <input id="avifSpeedInput" type="range" min="1" max="10" value="7">
+            </label>
+          </div>
+
+          <div class="checks">
+            <label><input id="autoOrientCheck" type="checkbox" checked> <span data-i18n="autoOrient">EXIF 自动扶正</span></label>
+            <label><input id="iccCheck" type="checkbox" checked> <span data-i18n="iccSrgb">ICC 转 sRGB (防 P3 发灰)</span></label>
+          </div>
+        </section>
+      </div>
+
+      <section id="cropControls" class="group hidden">
+        <label class="field">
+          <span data-i18n="aspectLabel">裁切比例</span>
+          <select id="aspectSelect">
+            <option value="1">1:1 (Square)</option>
+            <option value="1.3333333">4:3</option>
+            <option value="0.75">3:4</option>
+            <option value="1.7777778">16:9</option>
+            <option value="0.5625">9:16</option>
+          </select>
+        </label>
+        <label class="check-inline"><input id="showOverlayCheck" type="checkbox" checked> <span data-i18n="showOverlay">在对比图显示焦点与裁切框</span></label>
+      </section>
+
+      <section id="blurControls" class="group hidden">
+        <label class="field">
+          <span data-i18n="blurModeLabel">打码模式</span>
+          <select id="blurModeSelect">
+            <option value="0" data-i18n="blurGaussian">高斯模糊 (Gaussian)</option>
+            <option value="1" data-i18n="blurPixelate">像素化马赛克 (Pixelate)</option>
+            <option value="2" data-i18n="blurBoth">马赛克 + 高斯 (Strong)</option>
+          </select>
+        </label>
+        <label class="field">
+          <span><span data-i18n="blurIntensityLabel">强度系数 (div)</span> <strong id="blurDivVal">16</strong></span>
+          <input id="blurDivInput" type="range" min="4" max="48" value="16">
+        </label>
+      </section>
+
+      <div class="action-row">
+        <button id="runBtn" class="btn btn-primary full" type="button" data-i18n="runBtn">执行处理</button>
+        <button id="downloadBtn" class="btn btn-ghost" type="button" disabled data-i18n="downloadBtn">下载</button>
+      </div>
+      <p id="statusText" class="status-text">Initializing WebAssembly…</p>
+    </aside>
+
+    <section class="workspace">
+      <div class="panel viewer-panel">
+        <div class="viewer-header">
+          <span id="viewerHint" data-i18n="sliderHint">拖动中间滑块对比原图（左）与输出（右）</span>
+          <span id="dimBadge" class="badge">—</span>
+        </div>
+        <div class="compare-stage checkerboard" id="compareStage">
+          <img id="beforeImg" alt="Original">
+          <div id="afterClip" class="after-clip">
+            <img id="afterImg" alt="Processed">
+          </div>
+          <svg id="cropOverlay" class="crop-overlay hidden" viewBox="0 0 100 100" preserveAspectRatio="none"></svg>
+          <div id="splitHandle" class="split-handle" style="left:50%">
+            <div class="split-knob">⇆</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="metrics-grid">
+        <div class="panel metric-card">
+          <span class="metric-label" data-i18n="metricBefore">原始体积</span>
+          <strong id="mBefore">—</strong>
+        </div>
+        <div class="panel metric-card">
+          <span class="metric-label" data-i18n="metricAfter">输出体积</span>
+          <strong id="mAfter">—</strong>
+        </div>
+        <div class="panel metric-card">
+          <span class="metric-label" data-i18n="metricSaved">节省比例</span>
+          <strong id="mSaved" class="accent">—</strong>
+        </div>
+        <div class="panel metric-card">
+          <span class="metric-label">SSIMULACRA2</span>
+          <strong id="mSsim">—</strong>
+          <small id="mGrade" class="metric-sub">—</small>
+        </div>
+        <div class="panel metric-card">
+          <span class="metric-label" data-i18n="metricTime">耗时</span>
+          <strong id="mTime">—</strong>
+        </div>
+      </div>
+
+      <div class="inspect-grid">
+        <div class="panel inspect-card">
+          <h2 data-i18n="paletteTitle">主色调 & 渐变洗染 (点击色块复制)</h2>
+          <div id="swatches" class="swatches"></div>
+          <p id="iccNote" class="meta-note"></p>
+        </div>
+        <div class="panel inspect-card">
+          <h2 data-i18n="thumbhashTitle">ThumbHash 紧凑占位符</h2>
+          <div class="thumbhash-row">
+            <img id="thumbhashPreview" class="thumbhash-preview checkerboard" alt="ThumbHash preview">
+            <div class="thumbhash-meta">
+              <div class="kv"><span>Size</span><code id="thLen">—</code></div>
+              <div class="kv"><span>Base64</span><code id="thB64">—</code></div>
+              <div class="kv"><span>Hex</span><code id="thHex">—</code></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

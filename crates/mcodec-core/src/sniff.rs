@@ -42,6 +42,10 @@ pub enum MediaKind {
     Bzip2 = 20,
     /// woff2 字体 (brotli 内置)。
     Woff2 = 21,
+    /// BMP 未压缩位图。
+    Bmp = 22,
+    /// TIFF 图片 (可能未压缩或 LZW/Deflate)。
+    Tiff = 23,
 }
 
 impl MediaKind {
@@ -68,13 +72,15 @@ impl MediaKind {
             19 => MediaKind::Xz,
             20 => MediaKind::Bzip2,
             21 => MediaKind::Woff2,
+            22 => MediaKind::Bmp,
+            23 => MediaKind::Tiff,
             _ => MediaKind::Unknown,
         }
     }
 
     /// 该格式内部是否已是压缩数据 (通用压缩器再压无收益)。
     pub fn is_incompressible(self) -> bool {
-        !matches!(self, MediaKind::Unknown)
+        !matches!(self, MediaKind::Unknown | MediaKind::Bmp | MediaKind::Tiff)
     }
 
     /// 是否为音视频 / 图片等多媒体容器 (区别于 zip 等通用压缩容器)。
@@ -87,6 +93,8 @@ impl MediaKind {
                 | MediaKind::Webp
                 | MediaKind::Avif
                 | MediaKind::Heic
+                | MediaKind::Bmp
+                | MediaKind::Tiff
                 | MediaKind::Mp4
                 | MediaKind::Mov
                 | MediaKind::Mkv
@@ -196,6 +204,12 @@ pub fn sniff(data: &[u8]) -> MediaKind {
     if starts_with(data, b"wOF2") {
         return MediaKind::Woff2;
     }
+    if data.len() >= 14 && &data[..2] == b"BM" && data[6..10] == [0, 0, 0, 0] {
+        return MediaKind::Bmp;
+    }
+    if starts_with(data, b"II\x2A\x00") || starts_with(data, b"MM\x00\x2A") {
+        return MediaKind::Tiff;
+    }
     MediaKind::Unknown
 }
 
@@ -218,6 +232,12 @@ mod tests {
         let mut webp = b"RIFF\x00\x00\x00\x00WEBPVP8 ".to_vec();
         webp.extend(std::iter::repeat_n(0, 16));
         assert_eq!(sniff(&webp), MediaKind::Webp);
+        assert_eq!(
+            sniff(b"BM\x36\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00"),
+            MediaKind::Bmp
+        );
+        assert_eq!(sniff(b"II\x2A\x00\x08\x00\x00\x00"), MediaKind::Tiff);
+        assert_eq!(sniff(b"MM\x00\x2A\x00\x00\x00\x08"), MediaKind::Tiff);
     }
 
     #[test]
@@ -278,13 +298,17 @@ mod tests {
     #[test]
     fn kind_ids_stable() {
         // 对外 ABI 稳定性: id 与枚举一一对应
-        for id in 0..=21i32 {
+        for id in 0..=23i32 {
             let k = MediaKind::from_id(id);
             assert_eq!(k as i32, id, "MediaKind id {id} 映射异常");
         }
         assert_eq!(MediaKind::from_id(999), MediaKind::Unknown);
         assert!(MediaKind::Png.is_incompressible());
         assert!(MediaKind::Png.is_multimedia());
+        assert!(!MediaKind::Bmp.is_incompressible());
+        assert!(MediaKind::Bmp.is_multimedia());
+        assert!(!MediaKind::Tiff.is_incompressible());
+        assert!(MediaKind::Tiff.is_multimedia());
         assert!(MediaKind::ZipFamily.is_incompressible());
         assert!(!MediaKind::ZipFamily.is_multimedia());
         assert!(!MediaKind::Unknown.is_incompressible());

@@ -41,7 +41,7 @@ for f in \
   "target/$TARGET/release/mcodec"; do
   [[ -f "$f" ]] && cp "$f" "$dest/"
 done
-for f in mcodec.dll mcodec_jni.dll mcodec.exe; do
+for f in mcodec.dll mcodec.dll.lib mcodec.lib mcodec_jni.dll mcodec.exe; do
   [[ -f "target/$TARGET/release/$f" ]] && cp "target/$TARGET/release/$f" "$dest/"
 done
 for f in libmcodec.dylib libmcodec_jni.dylib; do

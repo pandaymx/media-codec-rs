@@ -18,6 +18,7 @@ public final class MediaCodec {
     public static final int CODEC_ZSTD = 1;
     public static final int CODEC_LZ4 = 2;
     public static final int CODEC_DEFLATE = 3;
+    public static final int CODEC_BROTLI = 4;
 
     public static final int FMT_WEBP = 0;
     public static final int FMT_AVIF = 1;
@@ -46,6 +47,8 @@ public final class MediaCodec {
     public static final int KIND_XZ = 19;
     public static final int KIND_BZIP2 = 20;
     public static final int KIND_WOFF2 = 21;
+    public static final int KIND_BMP = 22;
+    public static final int KIND_TIFF = 23;
 
     public static final int BLUR_GAUSSIAN = 0;
     public static final int BLUR_PIXELATE = 1;
@@ -83,6 +86,40 @@ public final class MediaCodec {
             float quality,
             boolean lossless,
             int maxSide) throws IOException;
+
+    public static native byte[] transcodeImageEx(
+            byte[] src,
+            int format,
+            float quality,
+            boolean lossless,
+            int maxSide,
+            int targetKb,
+            boolean autoOrient,
+            boolean convertIcc,
+            float minSsim,
+            int pngColors,
+            float pngDither,
+            int avifSpeed) throws IOException;
+
+    public static native byte[] transcodeAnimToWebpEx(
+            byte[] src,
+            float quality,
+            boolean lossless,
+            int maxSide,
+            float maxFps) throws IOException;
+
+    public static native float[] extractFocalPointRaw(byte[] src) throws IOException;
+
+    public static native byte[] smartCropImage(
+            byte[] src,
+            float aspectRatio,
+            int format,
+            float quality,
+            boolean lossless,
+            int maxSide,
+            int targetKb) throws IOException;
+
+    public static native double perceptualScore(byte[] reference, byte[] candidate) throws IOException;
 
     public static native byte[] blurToWebp(
             byte[] src, int mode, float quality, float sigmaDiv, float sigma) throws IOException;
@@ -150,6 +187,32 @@ public final class MediaCodec {
                 raw[3],
                 raw[4],
                 raw[5]);
+    }
+
+    public static FocalPointResult extractFocalPoint(byte[] src) throws IOException {
+        float[] raw = extractFocalPointRaw(src);
+        return new FocalPointResult(raw[0], raw[1], raw[2] >= 0.5f, raw[3]);
+    }
+
+    public static final class FocalPointResult {
+        public final float focusX;
+        public final float focusY;
+        public final boolean isPortraitSubject;
+        public final float confidence;
+
+        public FocalPointResult(float focusX, float focusY, boolean isPortraitSubject, float confidence) {
+            this.focusX = focusX;
+            this.focusY = focusY;
+            this.isPortraitSubject = isPortraitSubject;
+            this.confidence = confidence;
+        }
+
+        @Override
+        public String toString() {
+            return String.format(
+                    "FocalPointResult{x=%.3f, y=%.3f, portrait=%s, confidence=%.3f}",
+                    focusX, focusY, isPortraitSubject, confidence);
+        }
     }
 
     public static int toContrastColor(int argb) {

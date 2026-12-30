@@ -6,6 +6,7 @@
 
 use crate::error::{CodecError, Result};
 
+#[cfg(feature = "native")]
 /// 从样本集训练 zstd 字典 (COVER 算法, 由源码级集成的 libzstd 提供)。
 ///
 /// * `samples`: 同类样本, 建议几十到几百条, 每条几 KB 即可。
@@ -25,10 +26,14 @@ pub fn dict_id(dict: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "native")]
     use crate::backends::{compress_raw, decompress_raw};
+    #[cfg(feature = "native")]
     use crate::Codec;
 
     /// 模拟同批次相似图片: 共享头部结构 + 批内渐变内容。
+    #[cfg(feature = "native")]
     fn mock_media_batch() -> Vec<Vec<u8>> {
         (0..64)
             .map(|i| {
@@ -40,6 +45,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(feature = "native")]
     #[test]
     fn dict_shrinks_same_batch() {
         let batch = mock_media_batch();
@@ -69,6 +75,7 @@ mod tests {
         assert_ne!(dict_id(&a), dict_id(&b));
     }
 
+    #[cfg(feature = "native")]
     #[test]
     fn empty_samples_rejected() {
         assert!(train_dictionary(&[], 1024).is_err());

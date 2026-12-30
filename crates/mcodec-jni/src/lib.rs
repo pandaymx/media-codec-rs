@@ -1,8 +1,8 @@
 //! JNI bindings for `io.github.pandaymx.mediacodec.MediaCodec`.
 
 use jni::{
-    objects::{JByteArray, JClass, JIntArray, JString},
-    sys::{jboolean, jbyte, jfloat, jint, JNI_TRUE},
+    objects::{JByteArray, JClass, JFloatArray, JIntArray, JString},
+    sys::{jboolean, jbyte, jdouble, jfloat, jint, JNI_TRUE},
     JNIEnv,
 };
 
@@ -59,7 +59,7 @@ fn codec_from_jint(env: &mut JNIEnv, codec: jint) -> Option<Codec> {
     match u8::try_from(codec).ok().and_then(|id| Codec::from_id(id).ok()) {
         Some(c) => Some(c),
         None => {
-            arg_err(env, &format!("invalid codec id: {codec} (expected 0..3)"));
+            arg_err(env, &format!("invalid codec id: {codec} (expected 0..4)"));
             None
         }
     }
@@ -247,12 +247,215 @@ pub unsafe extern "system" fn Java_io_github_pandaymx_mediacodec_MediaCodec_tran
         quality,
         lossless: lossless == JNI_TRUE,
         max_side: if max_side == 0 { None } else { Some(max_side as u32) },
+        max_fps: None,
+        dedup_frames: true,
     };
     match mcodec_core::transcode_anim_to_webp(&src, opts) {
         Ok(out) => to_java_bytes(&mut env, &out),
         Err(e) => {
             io_err(&mut env, e.to_string());
             null_array()
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_io_github_pandaymx_mediacodec_MediaCodec_transcodeImageEx<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    src: JByteArray<'local>,
+    format: jint,
+    quality: jfloat,
+    lossless: jboolean,
+    max_side: jint,
+    target_kb: jint,
+    auto_orient: jboolean,
+    convert_icc: jboolean,
+    min_ssim: jfloat,
+    png_colors: jint,
+    png_dither: jfloat,
+    avif_speed: jint,
+) -> JByteArray<'local> {
+    let Some(src) = to_bytes(&mut env, &src, "src") else {
+        return null_array();
+    };
+    let fmt = match u8::try_from(format).ok().and_then(|id| OutputFormat::from_id(id).ok()) {
+        Some(f) => f,
+        None => {
+            arg_err(&mut env, &format!("invalid output format id: {format} (expected 0..3)"));
+            return null_array();
+        }
+    };
+    if max_side < 0 || target_kb < 0 {
+        arg_err(&mut env, "maxSide and targetKb must be >= 0");
+        return null_array();
+    }
+    let opts = TranscodeOptions {
+        format: fmt,
+        quality,
+        lossless: lossless == JNI_TRUE,
+        max_side: if max_side == 0 { None } else { Some(max_side as u32) },
+        target_kb: if target_kb == 0 { None } else { Some(target_kb as u32) },
+        auto_orient: auto_orient == JNI_TRUE,
+        convert_icc_to_srgb: convert_icc == JNI_TRUE,
+        avif_speed: avif_speed.clamp(1, 10) as u8,
+        png_colors: if png_colors <= 0 { 256 } else { png_colors.clamp(2, 256) as u16 },
+        png_dither,
+        min_ssim: if min_ssim > 0.0 { Some(min_ssim) } else { None },
+    };
+    match mcodec_core::transcode_image(&src, opts) {
+        Ok(out) => to_java_bytes(&mut env, &out),
+        Err(e) => {
+            io_err(&mut env, e.to_string());
+            null_array()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_io_github_pandaymx_mediacodec_MediaCodec_transcodeAnimToWebpEx<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    src: JByteArray<'local>,
+    quality: jfloat,
+    lossless: jboolean,
+    max_side: jint,
+    max_fps: jfloat,
+) -> JByteArray<'local> {
+    let Some(src) = to_bytes(&mut env, &src, "src") else {
+        return null_array();
+    };
+    if max_side < 0 {
+        arg_err(&mut env, "maxSide must be >= 0");
+        return null_array();
+    }
+    let opts = AnimTranscodeOptions {
+        quality,
+        lossless: lossless == JNI_TRUE,
+        max_side: if max_side == 0 { None } else { Some(max_side as u32) },
+        max_fps: if max_fps > 0.0 { Some(max_fps) } else { None },
+        dedup_frames: true,
+    };
+    match mcodec_core::transcode_anim_to_webp(&src, opts) {
+        Ok(out) => to_java_bytes(&mut env, &out),
+        Err(e) => {
+            io_err(&mut env, e.to_string());
+            null_array()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_io_github_pandaymx_mediacodec_MediaCodec_extractFocalPointRaw<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    src: JByteArray<'local>,
+) -> JFloatArray<'local> {
+    let null_float = || unsafe { JFloatArray::from_raw(std::ptr::null_mut()) };
+    let Some(src) = to_bytes(&mut env, &src, "src") else {
+        return null_float();
+    };
+    match mcodec_core::extract_focal_point(&src) {
+        Ok(f) => {
+            let vals: [jfloat; 4] = [
+                f.focus_x,
+                f.focus_y,
+                if f.is_portrait_subject { 1.0 } else { 0.0 },
+                f.confidence,
+            ];
+            let created = (|| -> jni::errors::Result<JFloatArray> {
+                let arr = env.new_float_array(4)?;
+                env.set_float_array_region(&arr, 0, &vals)?;
+                Ok(arr)
+            })();
+            match created {
+                Ok(arr) => arr,
+                Err(e) => {
+                    io_err(&mut env, format!("failed to allocate float[]: {e}"));
+                    null_float()
+                }
+            }
+        }
+        Err(e) => {
+            io_err(&mut env, e.to_string());
+            null_float()
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_io_github_pandaymx_mediacodec_MediaCodec_smartCropImage<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    src: JByteArray<'local>,
+    aspect_ratio: jfloat,
+    format: jint,
+    quality: jfloat,
+    lossless: jboolean,
+    max_side: jint,
+    target_kb: jint,
+) -> JByteArray<'local> {
+    let Some(src) = to_bytes(&mut env, &src, "src") else {
+        return null_array();
+    };
+    let fmt = match u8::try_from(format).ok().and_then(|id| OutputFormat::from_id(id).ok()) {
+        Some(f) => f,
+        None => {
+            arg_err(&mut env, &format!("invalid output format id: {format} (expected 0..3)"));
+            return null_array();
+        }
+    };
+    if max_side < 0 || target_kb < 0 {
+        arg_err(&mut env, "maxSide and targetKb must be >= 0");
+        return null_array();
+    }
+    let opts = TranscodeOptions {
+        format: fmt,
+        quality,
+        lossless: lossless == JNI_TRUE,
+        max_side: if max_side == 0 { None } else { Some(max_side as u32) },
+        target_kb: if target_kb == 0 { None } else { Some(target_kb as u32) },
+        ..TranscodeOptions::default()
+    };
+    match mcodec_core::smart_crop_image(&src, aspect_ratio, opts) {
+        Ok((bytes, _, _)) => to_java_bytes(&mut env, &bytes),
+        Err(e) => {
+            io_err(&mut env, e.to_string());
+            null_array()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_io_github_pandaymx_mediacodec_MediaCodec_perceptualScore<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    reference: JByteArray<'local>,
+    candidate: JByteArray<'local>,
+) -> jdouble {
+    let Some(ref_bytes) = to_bytes(&mut env, &reference, "reference") else {
+        return 0.0;
+    };
+    let Some(cand_bytes) = to_bytes(&mut env, &candidate, "candidate") else {
+        return 0.0;
+    };
+    match mcodec_core::perceptual_score_bytes(&ref_bytes, &cand_bytes) {
+        Ok(score) => score,
+        Err(e) => {
+            io_err(&mut env, e.to_string());
+            0.0
         }
     }
 }

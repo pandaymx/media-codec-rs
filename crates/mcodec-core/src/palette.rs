@@ -59,15 +59,20 @@ pub struct ImagePalette {
     pub content_text_argb: u32,
 }
 
-/// 从编码图片字节流 (PNG / JPEG / WebP / GIF) 提取完整调色板。
+/// 从编码图片字节流 (PNG / JPEG / WebP / GIF / BMP / TIFF) 提取完整调色板。
 pub fn extract_palette(data: &[u8]) -> Result<ImagePalette> {
     let kind = sniff(data);
     match kind {
-        MediaKind::Jpeg | MediaKind::Png | MediaKind::Webp | MediaKind::Gif => {}
+        MediaKind::Jpeg
+        | MediaKind::Png
+        | MediaKind::Webp
+        | MediaKind::Gif
+        | MediaKind::Bmp
+        | MediaKind::Tiff => {}
         _ => {
             return Err(CodecError::UnsupportedTranscode {
                 from: kind,
-                detail: "调色板提取仅支持 PNG/JPEG/WebP/GIF 图片输入",
+                detail: "调色板提取仅支持 PNG/JPEG/WebP/GIF/BMP/TIFF 图片输入",
             })
         }
     }

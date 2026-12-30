@@ -1,19 +1,24 @@
 //! `mcodec` — Cross-platform media & data compression CLI (`media-codec-rs`).
 
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use mcodec_core::{
-    compress_auto, compress_bound, decompress, is_animated_png, sniff, train_dictionary, Codec,
-    MediaKind, OutputFormat, TranscodeOptions,
+    compress_auto, compress_bound, compress_stream, decompress, decompress_stream, is_animated_png,
+    is_stream_frame, perceptual_grade, perceptual_score_bytes, smart_crop_image, sniff,
+    train_dictionary, Codec, MediaKind, OutputFormat, TranscodeOptions,
 };
+use rayon::prelude::*;
+use serde::Serialize;
 
 #[derive(Parser)]
 #[command(
     name = "mcodec",
     version,
-    about = "Cross-platform media & data compression CLI (Zstd/LZ4/Deflate + WebP/AVIF/JPEG/PNG + GIF/APNG + Motion Photo)",
+    about = "Cross-platform media & data compression CLI (Zstd/LZ4/Deflate/Brotli + WebP/AVIF/JPEG/PNG + GIF/APNG + Motion Photo + Smart Crop + SSIMULACRA2)",
     subcommand_required = true,
     arg_required_else_help = true
 )]
@@ -29,6 +34,7 @@ enum CodecArg {
     Zstd,
     Lz4,
     Deflate,
+    Brotli,
     Store,
 }
 
@@ -39,6 +45,7 @@ impl CodecArg {
             CodecArg::Zstd => Some(Codec::Zstd),
             CodecArg::Lz4 => Some(Codec::Lz4),
             CodecArg::Deflate => Some(Codec::Deflate),
+            CodecArg::Brotli => Some(Codec::Brotli),
             CodecArg::Store => Some(Codec::Store),
         }
     }
@@ -50,7 +57,7 @@ enum FormatArg {
     Avif,
     Jpeg,
     Png,
-    /// Preserve input image format (PNG→PNG, JPEG→JPEG, WebP→WebP).
+    /// Preserve input image format (PNG->PNG, JPEG->JPEG, WebP->WebP; BMP/TIFF->WebP).
     Same,
 }
 
@@ -73,7 +80,7 @@ impl From<ModeArg> for mcodec_core::BlurMode {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Compress a file into an MCF1 frame [alias: c]
+    /// Compress a file into an MCF1 frame or chunked MCS1 stream [alias: c]
     #[command(alias = "c")]
     Compress {
         input: PathBuf,
@@ -86,8 +93,14 @@ enum Command {
         /// Optional Zstd dictionary file
         #[arg(short, long)]
         dict: Option<PathBuf>,
+        /// Use chunked MCS1 streaming format (low memory for large files)
+        #[arg(long)]
+        stream: bool,
+        /// Chunk size in KiB for --stream mode (default: 1024 KiB)
+        #[arg(long, default_value_t = 1024)]
+        chunk_kb: usize,
     },
-    /// Decompress an MCF1 frame [alias: d]
+    /// Decompress an MCF1 frame or MCS1 stream (auto-detected by magic bytes) [alias: d]
     #[command(alias = "d")]
     Decompress {
         input: PathBuf,
@@ -106,18 +119,18 @@ enum Command {
         #[arg(long, default_value_t = 110 * 1024)]
         max_size: usize,
     },
-    /// Benchmark codecs × levels on a sample file
+    /// Benchmark codecs x levels on a sample file
     Bench {
         input: PathBuf,
         #[arg(short, long)]
         dict: Option<PathBuf>,
     },
-    /// Transcode/optimize static images (WebP/AVIF/JPEG/PNG), GIF/APNG, or Motion Photos [alias: t]
+    /// Transcode/optimize static images (file or directory batch), GIF/APNG, or Motion Photos [alias: t]
     #[command(alias = "t")]
     Transcode {
-        /// Input file (detected by magic bytes, extension-independent)
+        /// Input file or directory (detected by magic bytes, extension-independent)
         input: PathBuf,
-        /// Output file (defaults to input path with target format extension)
+        /// Output file or directory (defaults to sibling file with target extension)
         output: Option<PathBuf>,
         /// Target format for static images
         #[arg(short, long, value_enum, default_value = "webp")]
@@ -125,27 +138,108 @@ enum Command {
         /// Lossy quality 0..=100 (for lossy PNG, tunes NeuQuant sampling factor)
         #[arg(long, default_value_t = 80.0)]
         quality: f32,
-        /// Lossless mode (WebP / PNG only; conflicts with --target-kb)
+        /// Lossless mode (WebP / PNG only; conflicts with --target-kb / --min-ssim)
         #[arg(long)]
         lossless: bool,
         /// Proportional longest-edge downscale cap (never upscales)
         #[arg(long)]
         max_side: Option<u32>,
-        /// Target file-size ceiling in KiB (lossy mode; conflicts with --lossless)
-        #[arg(long, conflicts_with = "lossless")]
+        /// Target file-size ceiling in KiB (lossy mode; conflicts with --lossless / --min-ssim)
+        #[arg(long, conflicts_with_all = ["lossless", "min_ssim"])]
         target_kb: Option<u32>,
+        /// Target minimum SSIMULACRA2 score 0..=100 (WebP/JPEG/PNG; conflicts with --lossless / --target-kb)
+        #[arg(long, conflicts_with_all = ["lossless", "target_kb"])]
+        min_ssim: Option<f32>,
         /// AVIF encoder speed 1..=10 (1=slowest/smallest, 10=fastest)
         #[arg(long, default_value_t = 6)]
         avif_speed: u8,
         /// Maximum palette colors 2..=256 for lossy quantized PNG
         #[arg(long, default_value_t = 256)]
         png_colors: u16,
+        /// Floyd-Steinberg dithering strength 0.0..=1.0 for quantized PNG
+        #[arg(long, default_value_t = 0.75)]
+        png_dither: f32,
+        /// Cap animated GIF/APNG frame rate (<=120 fps), merging frame durations
+        #[arg(long)]
+        max_fps: Option<f32>,
         /// Disable EXIF orientation baking (metadata is still stripped on re-encode)
         #[arg(long)]
         no_auto_orient: bool,
-        /// Write output even if encoded size >= input size (useful for format conversion or EXIF strip)
+        /// Disable automatic RGB ICC profile -> sRGB conversion
+        #[arg(long)]
+        no_icc_srgb: bool,
+        /// Write output even if encoded size >= input size
         #[arg(long)]
         force: bool,
+        /// Worker threads for directory batch mode (0 = auto)
+        #[arg(short = 'j', long, default_value_t = 0)]
+        jobs: usize,
+        /// Preview savings without writing output files
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit machine-readable JSON summary report
+        #[arg(long)]
+        json: bool,
+    },
+    /// Smart focal-point crop and encode (file or directory batch)
+    Crop {
+        /// Input image file or directory
+        input: PathBuf,
+        /// Output file or directory
+        output: Option<PathBuf>,
+        /// Target aspect ratio (e.g. 1:1, 4:3, 16:9, or decimal like 1.5)
+        #[arg(long, default_value = "1:1")]
+        aspect: String,
+        /// Target output format
+        #[arg(short, long, value_enum, default_value = "webp")]
+        format: FormatArg,
+        /// Lossy quality 0..=100
+        #[arg(long, default_value_t = 80.0)]
+        quality: f32,
+        /// Lossless mode (WebP / PNG only)
+        #[arg(long)]
+        lossless: bool,
+        /// Proportional longest-edge cap after cropping
+        #[arg(long)]
+        max_side: Option<u32>,
+        /// Target file-size ceiling in KiB
+        #[arg(long, conflicts_with_all = ["lossless", "min_ssim"])]
+        target_kb: Option<u32>,
+        /// Target minimum SSIMULACRA2 score 0..=100 (WebP/JPEG/PNG)
+        #[arg(long, conflicts_with_all = ["lossless", "target_kb"])]
+        min_ssim: Option<f32>,
+        /// AVIF encoder speed 1..=10
+        #[arg(long, default_value_t = 6)]
+        avif_speed: u8,
+        /// Maximum palette colors 2..=256 for lossy quantized PNG
+        #[arg(long, default_value_t = 256)]
+        png_colors: u16,
+        /// Floyd-Steinberg dithering strength 0.0..=1.0
+        #[arg(long, default_value_t = 0.75)]
+        png_dither: f32,
+        /// Disable EXIF orientation baking
+        #[arg(long)]
+        no_auto_orient: bool,
+        /// Disable RGB ICC -> sRGB conversion
+        #[arg(long)]
+        no_icc_srgb: bool,
+        /// Worker threads for directory batch mode (0 = auto)
+        #[arg(short = 'j', long, default_value_t = 0)]
+        jobs: usize,
+        /// Preview without writing files
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit JSON report
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compute SSIMULACRA2 perceptual quality score between two images
+    Score {
+        reference: PathBuf,
+        candidate: PathBuf,
+        /// Emit JSON output
+        #[arg(long)]
+        json: bool,
     },
     /// Blur/pixelate an image and emit WebP (privacy / moderation)
     Blur {
@@ -170,6 +264,35 @@ enum Command {
         #[arg(long, default_value_t = 80.0)]
         quality: f32,
     },
+}
+
+#[derive(Serialize)]
+struct BatchItem {
+    input: String,
+    output: Option<String>,
+    status: String,
+    mode: String,
+    bytes_in: usize,
+    bytes_out: usize,
+    saved_pct: f64,
+    elapsed_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ssimulacra2: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct BatchSummary {
+    processed: usize,
+    skipped: usize,
+    failed: usize,
+    bytes_before: u64,
+    bytes_after: u64,
+    saved_pct: f64,
+    elapsed_ms: f64,
+    dry_run: bool,
+    items: Vec<BatchItem>,
 }
 
 fn main() -> std::process::ExitCode {
@@ -197,43 +320,113 @@ fn resolve_target_format(arg: FormatArg, kind: MediaKind) -> OutputFormat {
     }
 }
 
+fn parse_aspect_ratio(spec: &str) -> Result<f32, Box<dyn std::error::Error>> {
+    let trimmed = spec.trim();
+    if let Some((w_str, h_str)) = trimmed.split_once(':') {
+        let w: f32 = w_str.trim().parse()?;
+        let h: f32 = h_str.trim().parse()?;
+        if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+            return Err(format!("invalid aspect ratio '{spec}'").into());
+        }
+        return Ok(w / h);
+    }
+    let val: f32 = trimmed.parse()?;
+    if !val.is_finite() || val <= 0.0 {
+        return Err(format!("invalid aspect ratio '{spec}'").into());
+    }
+    Ok(val)
+}
+
 fn run(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
     match cmd {
-        Command::Compress { input, output, codec, level, dict } => {
-            let src = std::fs::read(&input)?;
+        Command::Compress {
+            input,
+            output,
+            codec,
+            level,
+            dict,
+            stream,
+            chunk_kb,
+        } => {
             let dict = read_opt(dict)?;
             let t0 = Instant::now();
-            let out = match codec.codec() {
-                Some(c) => mcodec_core::compress(c, level, &src, dict.as_deref())?,
-                None => compress_auto(level, &src, dict.as_deref())?,
-            };
-            let elapsed = t0.elapsed();
-            std::fs::write(&output, &out)?;
-            eprintln!(
-                "{}: {} -> {} bytes ({:.1}x, {:.1?}) -> {}",
-                input.display(),
-                src.len(),
-                out.len(),
-                src.len() as f64 / out.len().max(1) as f64,
-                elapsed,
-                output.display()
-            );
+            if stream {
+                let chunk_bytes = chunk_kb.saturating_mul(1024);
+                let mut reader = BufReader::new(File::open(&input)?);
+                let mut writer = BufWriter::new(File::create(&output)?);
+                let use_codec = codec.codec().unwrap_or(Codec::Zstd);
+                let stats = compress_stream(
+                    &mut reader,
+                    &mut writer,
+                    use_codec,
+                    level,
+                    chunk_bytes,
+                    dict.as_deref(),
+                )?;
+                std::io::Write::flush(&mut writer)?;
+                let elapsed = t0.elapsed();
+                eprintln!(
+                    "{}: {} -> {} bytes ({:.1}x, {} chunks, {} stored, {:.1?}) -> {}",
+                    input.display(),
+                    stats.bytes_in,
+                    stats.bytes_out,
+                    stats.bytes_in as f64 / stats.bytes_out.max(1) as f64,
+                    stats.chunks,
+                    stats.stored_chunks,
+                    elapsed,
+                    output.display()
+                );
+            } else {
+                let src = std::fs::read(&input)?;
+                let out = match codec.codec() {
+                    Some(c) => mcodec_core::compress(c, level, &src, dict.as_deref())?,
+                    None => compress_auto(level, &src, dict.as_deref())?,
+                };
+                let elapsed = t0.elapsed();
+                std::fs::write(&output, &out)?;
+                eprintln!(
+                    "{}: {} -> {} bytes ({:.1}x, {:.1?}) -> {}",
+                    input.display(),
+                    src.len(),
+                    out.len(),
+                    src.len() as f64 / out.len().max(1) as f64,
+                    elapsed,
+                    output.display()
+                );
+            }
         }
         Command::Decompress { input, output, dict } => {
-            let src = std::fs::read(&input)?;
             let dict = read_opt(dict)?;
             let t0 = Instant::now();
-            let out = decompress(&src, dict.as_deref())?;
-            let elapsed = t0.elapsed();
-            std::fs::write(&output, &out)?;
-            eprintln!(
-                "{}: {} -> {} bytes ({:.1?}) -> {}",
-                input.display(),
-                src.len(),
-                out.len(),
-                elapsed,
-                output.display()
-            );
+            let mut head = [0u8; 4];
+            let head_len = File::open(&input)?.read(&mut head)?;
+            if head_len >= 4 && is_stream_frame(&head) {
+                let mut reader = BufReader::new(File::open(&input)?);
+                let mut writer = BufWriter::new(File::create(&output)?);
+                let stats = decompress_stream(&mut reader, &mut writer, dict.as_deref())?;
+                std::io::Write::flush(&mut writer)?;
+                eprintln!(
+                    "{}: {} -> {} bytes ({} chunks, MCS1, {:.1?}) -> {}",
+                    input.display(),
+                    stats.bytes_in,
+                    stats.bytes_out,
+                    stats.chunks,
+                    t0.elapsed(),
+                    output.display()
+                );
+            } else {
+                let src = std::fs::read(&input)?;
+                let out = decompress(&src, dict.as_deref())?;
+                std::fs::write(&output, &out)?;
+                eprintln!(
+                    "{}: {} -> {} bytes (MCF1, {:.1?}) -> {}",
+                    input.display(),
+                    src.len(),
+                    out.len(),
+                    t0.elapsed(),
+                    output.display()
+                );
+            }
         }
         Command::Sniff { input } => {
             let src = std::fs::read(&input)?;
@@ -241,8 +434,12 @@ fn run(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
             let is_apng = kind == MediaKind::Png && is_animated_png(&src);
             let (label, advice): (String, &str) = match kind {
                 MediaKind::Unknown => {
-                    ("Unknown".into(), "Compressible; recommend Zstd level 3..9")
+                    ("Unknown".into(), "Compressible; recommend Zstd/Brotli level 3..9")
                 }
+                MediaKind::Bmp | MediaKind::Tiff => (
+                    format!("{kind:?} (uncompressed/raw image)"),
+                    "Compressible or transcode via `mcodec t` to WebP/AVIF/PNG/JPEG",
+                ),
                 MediaKind::Png if is_apng => (
                     "Png (APNG animated)".into(),
                     "Animated PNG; use `mcodec t` to transcode to animated WebP",
@@ -277,7 +474,10 @@ fn run(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("training Zstd dictionary from {} files...", files.len());
             let owned: Vec<Vec<u8>> = files
                 .iter()
-                .map(|f| std::fs::read(f).map(|d| d.into_iter().take(1024 * 1024).collect::<Vec<u8>>()))
+                .map(|f| {
+                    std::fs::read(f)
+                        .map(|d| d.into_iter().take(1024 * 1024).collect::<Vec<u8>>())
+                })
                 .collect::<Result<_, _>>()?;
             let slices: Vec<&[u8]> = owned.iter().map(|v| v.as_slice()).collect();
             let trained = train_dictionary(&slices, max_size)?;
@@ -292,109 +492,139 @@ fn run(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
             lossless,
             max_side,
             target_kb,
+            min_ssim,
             avif_speed,
             png_colors,
+            png_dither,
+            max_fps,
             no_auto_orient,
+            no_icc_srgb,
             force,
+            jobs,
+            dry_run,
+            json,
         } => {
-            let src = std::fs::read(&input)?;
-            let kind = sniff(&src);
-            let t0 = Instant::now();
-            // Route priority: Motion Photo > Animated (GIF/APNG) > Static image.
-            let (out_bytes, mode, default_ext) = if let Some(info) = mcodec_core::detect_motion(&src)
-            {
-                if info.flavor == mcodec_core::MotionFlavor::LivpZip {
-                    return Err(".livp (iOS Live Photo) transcoding is not supported yet".into());
-                }
-                if lossless {
-                    return Err("Motion Photo still recompression is lossy JPEG; --lossless unsupported".into());
-                }
-                let (out_bytes, report) = mcodec_core::recompress_motion_photo(
-                    &src,
-                    mcodec_core::MotionOptions { quality, max_side, target_kb },
-                )?;
-                let mut m = format!(
-                    "motion {:?}: still {} -> {} B, video passthrough {} B",
-                    report.flavor, report.still_before, report.still_after, report.tail_len
-                );
-                if let Some(kb) = target_kb {
-                    m.push_str(&format!(", target<={kb}KB"));
-                }
-                if let Some(ms) = max_side {
-                    m.push_str(&format!(", max_side<={ms}"));
-                }
-                (out_bytes, m, "jpg")
-            } else if mcodec_core::can_transcode_anim(&src) {
-                if target_kb.is_some() {
-                    return Err("animated transcoding does not support --target-kb; use --quality / --max-side".into());
-                }
-                let src_label = if kind == MediaKind::Gif { "GIF" } else { "APNG" };
-                let out_bytes = mcodec_core::transcode_anim_to_webp(
-                    &src,
-                    mcodec_core::AnimTranscodeOptions { quality, lossless, max_side },
-                )?;
-                let mut m = if lossless {
-                    format!("{src_label}->WebP (animated lossless)")
-                } else {
-                    format!("{src_label}->WebP (animated q{quality:.0})")
-                };
-                if let Some(ms) = max_side {
-                    m.push_str(&format!(", max_side<={ms}"));
-                }
-                (out_bytes, m, "webp")
-            } else {
-                let target_fmt = resolve_target_format(format, kind);
-                let out_bytes = mcodec_core::transcode_image(
-                    &src,
-                    TranscodeOptions {
-                        format: target_fmt,
-                        quality,
-                        lossless,
-                        max_side,
-                        target_kb,
-                        auto_orient: !no_auto_orient,
-                        avif_speed,
-                        png_colors,
-                    },
-                )?;
-                let mut m = match target_fmt {
-                    OutputFormat::Png if lossless => "PNG lossless (EXIF stripped)".to_string(),
-                    OutputFormat::Png => format!("PNG indexed <= {png_colors} colors"),
-                    OutputFormat::Avif => format!("AVIF q{quality:.0} speed={avif_speed}"),
-                    OutputFormat::Jpeg => format!("JPEG q{quality:.0} (EXIF stripped)"),
-                    OutputFormat::Webp if lossless => "WebP lossless".to_string(),
-                    OutputFormat::Webp => format!("WebP q{quality:.0}"),
-                };
-                if let Some(ms) = max_side {
-                    m.push_str(&format!(", max_side<={ms}"));
-                }
-                if let Some(kb) = target_kb {
-                    m.push_str(&format!(", target<={kb}KB"));
-                }
-                (out_bytes, m, target_fmt.extension())
+            let cfg = TranscodeCfg {
+                format,
+                quality,
+                lossless,
+                max_side,
+                target_kb,
+                min_ssim,
+                avif_speed,
+                png_colors,
+                png_dither,
+                max_fps,
+                auto_orient: !no_auto_orient,
+                convert_icc_to_srgb: !no_icc_srgb,
+                force,
+                dry_run,
             };
-            let elapsed = t0.elapsed();
-            let out = output.unwrap_or_else(|| input.with_extension(default_ext));
-            if !force && out_bytes.len() >= src.len() {
-                eprintln!(
-                    "warning: {} ({} bytes) -> {} bytes (not smaller); skipping write (pass --force to override)",
-                    input.display(),
-                    src.len(),
-                    out_bytes.len()
-                );
-                return Ok(());
+            if input.is_dir() {
+                run_batch_transcode(&input, output.as_deref(), cfg, jobs, json)?;
+            } else {
+                let item = process_single_transcode(&input, output.as_deref(), cfg);
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&item)?);
+                } else if item.status == "failed" {
+                    return Err(item.error.unwrap_or_else(|| "transcode failed".into()).into());
+                } else if item.status == "skipped" {
+                    eprintln!(
+                        "warning: {} ({} bytes) -> {} bytes (not smaller); skipping write (pass --force to override)",
+                        item.input, item.bytes_in, item.bytes_out
+                    );
+                } else {
+                    let prefix = if dry_run { "[dry-run] " } else { "" };
+                    let ssim_note = item
+                        .ssimulacra2
+                        .map(|s| format!(", SSIMULACRA2={s:.2}"))
+                        .unwrap_or_default();
+                    println!(
+                        "{prefix}{}: {} -> {} bytes (saved {:.1}%, {}{ssim_note}, {:.1}ms) -> {}",
+                        item.input,
+                        item.bytes_in,
+                        item.bytes_out,
+                        item.saved_pct,
+                        item.mode,
+                        item.elapsed_ms,
+                        item.output.unwrap_or_default()
+                    );
+                }
             }
-            std::fs::write(&out, &out_bytes)?;
-            println!(
-                "{}: {} -> {} bytes (saved {:.1}%, {}, {:.1?}) -> {}",
-                input.display(),
-                src.len(),
-                out_bytes.len(),
-                (1.0 - out_bytes.len() as f64 / src.len().max(1) as f64) * 100.0,
-                mode,
-                elapsed,
-                out.display()
-            );
+        }
+        Command::Crop {
+            input,
+            output,
+            aspect,
+            format,
+            quality,
+            lossless,
+            max_side,
+            target_kb,
+            min_ssim,
+            avif_speed,
+            png_colors,
+            png_dither,
+            no_auto_orient,
+            no_icc_srgb,
+            jobs,
+            dry_run,
+            json,
+        } => {
+            let aspect_ratio = parse_aspect_ratio(&aspect)?;
+            let cfg = CropCfg {
+                aspect_ratio,
+                format,
+                quality,
+                lossless,
+                max_side,
+                target_kb,
+                min_ssim,
+                avif_speed,
+                png_colors,
+                png_dither,
+                auto_orient: !no_auto_orient,
+                convert_icc_to_srgb: !no_icc_srgb,
+                dry_run,
+            };
+            if input.is_dir() {
+                run_batch_crop(&input, output.as_deref(), cfg, jobs, json)?;
+            } else {
+                let item = process_single_crop(&input, output.as_deref(), cfg);
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&item)?);
+                } else if item.status == "failed" {
+                    return Err(item.error.unwrap_or_else(|| "crop failed".into()).into());
+                } else {
+                    let prefix = if dry_run { "[dry-run] " } else { "" };
+                    println!(
+                        "{prefix}{}: {} -> {} bytes ({}, {:.1}ms) -> {}",
+                        item.input,
+                        item.bytes_in,
+                        item.bytes_out,
+                        item.mode,
+                        item.elapsed_ms,
+                        item.output.unwrap_or_default()
+                    );
+                }
+            }
+        }
+        Command::Score { reference, candidate, json } => {
+            let ref_bytes = std::fs::read(&reference)?;
+            let cand_bytes = std::fs::read(&candidate)?;
+            let score = perceptual_score_bytes(&ref_bytes, &cand_bytes)?;
+            let grade = perceptual_grade(score);
+            if json {
+                let v = serde_json::json!({
+                    "reference": reference.display().to_string(),
+                    "candidate": candidate.display().to_string(),
+                    "ssimulacra2": score,
+                    "grade": grade,
+                });
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                println!("SSIMULACRA2: {:.4} ({grade})", score);
+            }
         }
         Command::Blur { input, output, quality, div, sigma, mode } => {
             let src = std::fs::read(&input)?;
@@ -450,7 +680,12 @@ fn run(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
             let t0 = Instant::now();
             let hash = if matches!(
                 kind,
-                MediaKind::Jpeg | MediaKind::Png | MediaKind::Webp | MediaKind::Gif
+                MediaKind::Jpeg
+                    | MediaKind::Png
+                    | MediaKind::Webp
+                    | MediaKind::Gif
+                    | MediaKind::Bmp
+                    | MediaKind::Tiff
             ) {
                 mcodec_core::encode_thumbhash(&src)?
             } else {
@@ -495,6 +730,7 @@ fn run(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
                 ("zstd", Codec::Zstd),
                 ("lz4", Codec::Lz4),
                 ("deflate", Codec::Deflate),
+                ("brotli", Codec::Brotli),
             ];
             for (name, codec) in codecs {
                 for level in [1u8, 3, 6, 12, 19] {
@@ -534,6 +770,450 @@ fn run(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+#[derive(Copy, Clone)]
+struct TranscodeCfg {
+    format: FormatArg,
+    quality: f32,
+    lossless: bool,
+    max_side: Option<u32>,
+    target_kb: Option<u32>,
+    min_ssim: Option<f32>,
+    avif_speed: u8,
+    png_colors: u16,
+    png_dither: f32,
+    max_fps: Option<f32>,
+    auto_orient: bool,
+    convert_icc_to_srgb: bool,
+    force: bool,
+    dry_run: bool,
+}
+
+#[derive(Copy, Clone)]
+struct CropCfg {
+    aspect_ratio: f32,
+    format: FormatArg,
+    quality: f32,
+    lossless: bool,
+    max_side: Option<u32>,
+    target_kb: Option<u32>,
+    min_ssim: Option<f32>,
+    avif_speed: u8,
+    png_colors: u16,
+    png_dither: f32,
+    auto_orient: bool,
+    convert_icc_to_srgb: bool,
+    dry_run: bool,
+}
+
+fn process_single_transcode(input: &Path, output: Option<&Path>, cfg: TranscodeCfg) -> BatchItem {
+    let t0 = Instant::now();
+    let res = (|| -> Result<(PathBuf, usize, usize, String, Option<f64>, bool), Box<dyn std::error::Error>> {
+        let src = std::fs::read(input)?;
+        let bytes_in = src.len();
+        let kind = sniff(&src);
+        let (out_bytes, mode, default_ext, ssim) = if let Some(info) = mcodec_core::detect_motion(&src)
+        {
+            if info.flavor == mcodec_core::MotionFlavor::LivpZip {
+                return Err(".livp (iOS Live Photo) transcoding is not supported yet".into());
+            }
+            if cfg.lossless {
+                return Err("Motion Photo still recompression is lossy JPEG; --lossless unsupported".into());
+            }
+            let (out_bytes, report) = mcodec_core::recompress_motion_photo(
+                &src,
+                mcodec_core::MotionOptions {
+                    quality: cfg.quality,
+                    max_side: cfg.max_side,
+                    target_kb: cfg.target_kb,
+                },
+            )?;
+            let m = format!(
+                "motion {:?}: {}->{}B + video {}B",
+                report.flavor, report.still_before, report.still_after, report.tail_len
+            );
+            (out_bytes, m, "jpg", None)
+        } else if mcodec_core::can_transcode_anim(&src) {
+            if cfg.target_kb.is_some() || cfg.min_ssim.is_some() {
+                return Err("animated transcoding does not support --target-kb / --min-ssim".into());
+            }
+            let src_label = if kind == MediaKind::Gif { "GIF" } else { "APNG" };
+            let out_bytes = mcodec_core::transcode_anim_to_webp(
+                &src,
+                mcodec_core::AnimTranscodeOptions {
+                    quality: cfg.quality,
+                    lossless: cfg.lossless,
+                    max_side: cfg.max_side,
+                    max_fps: cfg.max_fps,
+                    dedup_frames: true,
+                },
+            )?;
+            let mut m = if cfg.lossless {
+                format!("{src_label}->WebP (animated lossless)")
+            } else {
+                format!("{src_label}->WebP (animated q{:.0})", cfg.quality)
+            };
+            if let Some(fps) = cfg.max_fps {
+                m.push_str(&format!(", max_fps={fps:.1}"));
+            }
+            (out_bytes, m, "webp", None)
+        } else {
+            let target_fmt = resolve_target_format(cfg.format, kind);
+            let (out_bytes, report) = mcodec_core::transcode_image_with_report(
+                &src,
+                TranscodeOptions {
+                    format: target_fmt,
+                    quality: cfg.quality,
+                    lossless: cfg.lossless,
+                    max_side: cfg.max_side,
+                    target_kb: cfg.target_kb,
+                    auto_orient: cfg.auto_orient,
+                    convert_icc_to_srgb: cfg.convert_icc_to_srgb,
+                    avif_speed: cfg.avif_speed,
+                    png_colors: cfg.png_colors,
+                    png_dither: cfg.png_dither,
+                    min_ssim: cfg.min_ssim,
+                },
+            )?;
+            let mut m = if let Some(s) = cfg.min_ssim {
+                format!("{:?} min_ssim={s:.0}", target_fmt)
+            } else {
+                match target_fmt {
+                    OutputFormat::Png if cfg.lossless => "PNG lossless".into(),
+                    OutputFormat::Png => {
+                        format!("PNG <= {}c dither={:.2}", cfg.png_colors, cfg.png_dither)
+                    }
+                    OutputFormat::Avif => format!("AVIF q{:.0} s{}", cfg.quality, cfg.avif_speed),
+                    OutputFormat::Jpeg => format!("JPEG q{:.0}", cfg.quality),
+                    OutputFormat::Webp if cfg.lossless => "WebP lossless".into(),
+                    OutputFormat::Webp => format!("WebP q{:.0}", cfg.quality),
+                }
+            };
+            if report.icc_converted {
+                m.push_str(" ICC->sRGB");
+            }
+            (out_bytes, m, target_fmt.extension(), report.ssimulacra2)
+        };
+
+        let out_path = output
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| input.with_extension(default_ext));
+        let skip = !cfg.force && out_bytes.len() >= bytes_in;
+        if !skip && !cfg.dry_run {
+            if let Some(parent) = out_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            std::fs::write(&out_path, &out_bytes)?;
+        }
+        Ok((out_path, bytes_in, out_bytes.len(), mode, ssim, skip))
+    })();
+
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    match res {
+        Ok((out_path, bytes_in, bytes_out, mode, ssim, skip)) => {
+            let saved_pct = if bytes_in == 0 {
+                0.0
+            } else {
+                (1.0 - bytes_out as f64 / bytes_in as f64) * 100.0
+            };
+            BatchItem {
+                input: input.display().to_string(),
+                output: Some(out_path.display().to_string()),
+                status: if skip { "skipped" } else { "ok" }.into(),
+                mode,
+                bytes_in,
+                bytes_out,
+                saved_pct,
+                elapsed_ms,
+                ssimulacra2: ssim,
+                error: None,
+            }
+        }
+        Err(e) => BatchItem {
+            input: input.display().to_string(),
+            output: None,
+            status: "failed".into(),
+            mode: String::new(),
+            bytes_in: 0,
+            bytes_out: 0,
+            saved_pct: 0.0,
+            elapsed_ms,
+            ssimulacra2: None,
+            error: Some(e.to_string()),
+        },
+    }
+}
+
+fn process_single_crop(input: &Path, output: Option<&Path>, cfg: CropCfg) -> BatchItem {
+    let t0 = Instant::now();
+    let res = (|| -> Result<(PathBuf, usize, usize, String), Box<dyn std::error::Error>> {
+        let src = std::fs::read(input)?;
+        let bytes_in = src.len();
+        let kind = sniff(&src);
+        let target_fmt = resolve_target_format(cfg.format, kind);
+        let (out_bytes, focal, rect) = smart_crop_image(
+            &src,
+            cfg.aspect_ratio,
+            TranscodeOptions {
+                format: target_fmt,
+                quality: cfg.quality,
+                lossless: cfg.lossless,
+                max_side: cfg.max_side,
+                target_kb: cfg.target_kb,
+                auto_orient: cfg.auto_orient,
+                convert_icc_to_srgb: cfg.convert_icc_to_srgb,
+                avif_speed: cfg.avif_speed,
+                png_colors: cfg.png_colors,
+                png_dither: cfg.png_dither,
+                min_ssim: cfg.min_ssim,
+            },
+        )?;
+        let out_path = output
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| input.with_extension(target_fmt.extension()));
+        if !cfg.dry_run {
+            if let Some(parent) = out_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            std::fs::write(&out_path, &out_bytes)?;
+        }
+        let mode = format!(
+            "crop {}x{} @({},{}) focus=({:.2},{:.2}){}",
+            rect.width,
+            rect.height,
+            rect.x,
+            rect.y,
+            focal.focus_x,
+            focal.focus_y,
+            if focal.is_portrait_subject { " portrait" } else { "" }
+        );
+        Ok((out_path, bytes_in, out_bytes.len(), mode))
+    })();
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    match res {
+        Ok((out_path, bytes_in, bytes_out, mode)) => BatchItem {
+            input: input.display().to_string(),
+            output: Some(out_path.display().to_string()),
+            status: "ok".into(),
+            mode,
+            bytes_in,
+            bytes_out,
+            saved_pct: if bytes_in == 0 {
+                0.0
+            } else {
+                (1.0 - bytes_out as f64 / bytes_in as f64) * 100.0
+            },
+            elapsed_ms,
+            ssimulacra2: None,
+            error: None,
+        },
+        Err(e) => BatchItem {
+            input: input.display().to_string(),
+            output: None,
+            status: "failed".into(),
+            mode: String::new(),
+            bytes_in: 0,
+            bytes_out: 0,
+            saved_pct: 0.0,
+            elapsed_ms,
+            ssimulacra2: None,
+            error: Some(e.to_string()),
+        },
+    }
+}
+
+fn collect_media_files(dir: &Path, include_anim_motion: bool) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = walkdir::WalkDir::new(dir)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .map(|e| e.path().to_path_buf())
+        .filter(|p| {
+            let Ok(mut f) = File::open(p) else { return false };
+            let mut head = [0u8; 64];
+            let Ok(n) = f.read(&mut head) else { return false };
+            let slice = &head[..n];
+            let kind = sniff(slice);
+            if matches!(
+                kind,
+                MediaKind::Jpeg | MediaKind::Png | MediaKind::Webp | MediaKind::Bmp | MediaKind::Tiff
+            ) {
+                return true;
+            }
+            include_anim_motion && kind == MediaKind::Gif
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+fn compute_batch_output(
+    src_root: &Path,
+    out_root: Option<&Path>,
+    file: &Path,
+    format: FormatArg,
+) -> Option<PathBuf> {
+    let out_root = out_root?;
+    let rel = file.strip_prefix(src_root).unwrap_or(file);
+    let mut target = out_root.join(rel);
+    if format != FormatArg::Same {
+        let ext = match format {
+            FormatArg::Webp => "webp",
+            FormatArg::Avif => "avif",
+            FormatArg::Jpeg => "jpg",
+            FormatArg::Png => "png",
+            FormatArg::Same => unreachable!(),
+        };
+        target.set_extension(ext);
+    }
+    Some(target)
+}
+
+fn build_pool(jobs: usize) -> Result<rayon::ThreadPool, Box<dyn std::error::Error>> {
+    let mut builder = rayon::ThreadPoolBuilder::new();
+    if jobs > 0 {
+        builder = builder.num_threads(jobs);
+    }
+    Ok(builder.build()?)
+}
+
+fn print_summary(summary: &BatchSummary, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(summary)?);
+    } else {
+        for item in &summary.items {
+            match item.status.as_str() {
+                "ok" => println!(
+                    "  OK   {} -> {} ({} -> {} B, {:.1}%, {:.1}ms)",
+                    item.input,
+                    item.output.as_deref().unwrap_or(""),
+                    item.bytes_in,
+                    item.bytes_out,
+                    item.saved_pct,
+                    item.elapsed_ms
+                ),
+                "skipped" => println!(
+                    "  SKIP {} ({} -> {} B, not smaller)",
+                    item.input, item.bytes_in, item.bytes_out
+                ),
+                _ => eprintln!(
+                    "  ERR  {}: {}",
+                    item.input,
+                    item.error.as_deref().unwrap_or("unknown error")
+                ),
+            }
+        }
+        println!(
+            "\nsummary{}: processed={} skipped={} failed={} | {} -> {} B (saved {:.1}%) | {:.1}ms",
+            if summary.dry_run { " [dry-run]" } else { "" },
+            summary.processed,
+            summary.skipped,
+            summary.failed,
+            summary.bytes_before,
+            summary.bytes_after,
+            summary.saved_pct,
+            summary.elapsed_ms
+        );
+    }
+    Ok(())
+}
+
+fn run_batch_transcode(
+    input_dir: &Path,
+    output_dir: Option<&Path>,
+    cfg: TranscodeCfg,
+    jobs: usize,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let t0 = Instant::now();
+    let files = collect_media_files(input_dir, true);
+    let pool = build_pool(jobs)?;
+    let items: Vec<BatchItem> = pool.install(|| {
+        files
+            .par_iter()
+            .map(|f| {
+                let out_path = compute_batch_output(input_dir, output_dir, f, cfg.format);
+                process_single_transcode(f, out_path.as_deref(), cfg)
+            })
+            .collect()
+    });
+    let summary = summarize_items(items, t0.elapsed().as_secs_f64() * 1000.0, cfg.dry_run);
+    print_summary(&summary, json)?;
+    if summary.failed > 0 {
+        return Err(format!("{} file(s) failed", summary.failed).into());
+    }
+    Ok(())
+}
+
+fn run_batch_crop(
+    input_dir: &Path,
+    output_dir: Option<&Path>,
+    cfg: CropCfg,
+    jobs: usize,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let t0 = Instant::now();
+    let files = collect_media_files(input_dir, false);
+    let pool = build_pool(jobs)?;
+    let items: Vec<BatchItem> = pool.install(|| {
+        files
+            .par_iter()
+            .map(|f| {
+                let out_path = compute_batch_output(input_dir, output_dir, f, cfg.format);
+                process_single_crop(f, out_path.as_deref(), cfg)
+            })
+            .collect()
+    });
+    let summary = summarize_items(items, t0.elapsed().as_secs_f64() * 1000.0, cfg.dry_run);
+    print_summary(&summary, json)?;
+    if summary.failed > 0 {
+        return Err(format!("{} file(s) failed", summary.failed).into());
+    }
+    Ok(())
+}
+
+fn summarize_items(items: Vec<BatchItem>, elapsed_ms: f64, dry_run: bool) -> BatchSummary {
+    let mut processed = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+    let mut bytes_before = 0u64;
+    let mut bytes_after = 0u64;
+    for item in &items {
+        match item.status.as_str() {
+            "ok" => {
+                processed += 1;
+                bytes_before += item.bytes_in as u64;
+                bytes_after += item.bytes_out as u64;
+            }
+            "skipped" => {
+                skipped += 1;
+            }
+            _ => {
+                failed += 1;
+            }
+        }
+    }
+    let saved_pct = if bytes_before == 0 {
+        0.0
+    } else {
+        (1.0 - bytes_after as f64 / bytes_before as f64) * 100.0
+    };
+    BatchSummary {
+        processed,
+        skipped,
+        failed,
+        bytes_before,
+        bytes_after,
+        saved_pct,
+        elapsed_ms,
+        dry_run,
+        items,
+    }
 }
 
 fn read_opt(path: Option<PathBuf>) -> Result<Option<Vec<u8>>, std::io::Error> {

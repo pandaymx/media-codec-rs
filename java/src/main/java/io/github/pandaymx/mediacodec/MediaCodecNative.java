@@ -36,6 +36,8 @@ final class MediaCodecNative {
                 Path dir = Files.createTempDirectory("mcodec-native-");
                 Path target = dir.resolve(embeddedLibName());
                 Files.copy(in, target, StandardCopyOption.REPLACE_EXISTING);
+                target.toFile().deleteOnExit();
+                dir.toFile().deleteOnExit();
                 System.load(target.toAbsolutePath().toString());
                 loaded = true;
             } catch (IOException e) {

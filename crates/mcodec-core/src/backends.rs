@@ -1,10 +1,10 @@
 //! 各编解码后端的 one-shot 压缩 / 解压实现。
 //!
 //! 源码级集成说明:
-//! - `zstd-sys` / `lz4-sys` 默认通过 `cc` 把官方 C 源码直接编进产物,
+//! - `zstd-sys` / `lz4-sys` (`native` feature) 默认通过 `cc` 把官方 C 源码直接编进产物,
 //!   不依赖系统安装的任何压缩库, 各平台行为一致。
-//! - `flate2` 默认后端为 `miniz_oxide` (纯 Rust 的 zlib 兼容实现, Firefox 同款),
-//!   同样直接编进产物, 无系统依赖。
+//! - `flate2` 默认后端为 `miniz_oxide` (纯 Rust 的 zlib 兼容实现), `brotli` 同样纯 Rust,
+//!   因此关闭 `native` feature 后 (`mcodec-wasm`) 零 C 依赖可直编 `wasm32-unknown-unknown`。
 //!
 //! lz4 块开启 `prepend_size`, 输出自带原始长度前缀, 裸块也能独立解压;
 //! zstd 解压需要容量提示 (帧头 orig_len), 无提示时退化为流式解码 (不支持字典)。
@@ -25,6 +25,7 @@ pub fn compress_raw(codec: Codec, level: u8, src: &[u8], dict: &[u8]) -> Result<
         Codec::Zstd => zstd_compress(src, level, dict),
         Codec::Lz4 => lz4_compress(src, level),
         Codec::Deflate => deflate_compress(src, level),
+        Codec::Brotli => brotli_compress(src, level),
     }
 }
 
@@ -46,6 +47,7 @@ pub fn decompress_raw(
         Codec::Zstd => zstd_decompress(src, cap_hint, dict),
         Codec::Lz4 => lz4_decompress(src),
         Codec::Deflate => deflate_decompress(src, cap_hint),
+        Codec::Brotli => brotli_decompress(src, cap_hint),
     }
 }
 
@@ -55,15 +57,15 @@ pub fn compress_bound(codec: Codec, src_len: usize) -> usize {
     match codec {
         Codec::Store => src_len,
         Codec::Zstd => zstd_compress_bound(src_len),
-        Codec::Lz4 => lz4::block::compress_bound(src_len)
-            .unwrap_or(src_len.saturating_mul(2))
-            + 8,
+        Codec::Lz4 => lz4_compress_bound(src_len),
         Codec::Deflate => src_len + (src_len >> 12) + (src_len >> 14) + (src_len >> 25) + 13,
+        Codec::Brotli => src_len + (src_len >> 7) + 64,
     }
 }
 
 // ---------- zstd ----------
 
+#[cfg(feature = "native")]
 fn zstd_compress(src: &[u8], level: u8, dict: &[u8]) -> Result<Vec<u8>> {
     if dict.is_empty() {
         zstd::bulk::compress(src, level as i32)
@@ -74,6 +76,12 @@ fn zstd_compress(src: &[u8], level: u8, dict: &[u8]) -> Result<Vec<u8>> {
     .map_err(|e| CodecError::Backend(e.to_string()))
 }
 
+#[cfg(not(feature = "native"))]
+fn zstd_compress(_src: &[u8], _level: u8, _dict: &[u8]) -> Result<Vec<u8>> {
+    Err(CodecError::Backend("zstd requires native feature".into()))
+}
+
+#[cfg(feature = "native")]
 fn zstd_decompress(src: &[u8], cap_hint: Option<usize>, dict: &[u8]) -> Result<Vec<u8>> {
     match cap_hint {
         Some(cap) => {
@@ -96,6 +104,11 @@ fn zstd_decompress(src: &[u8], cap_hint: Option<usize>, dict: &[u8]) -> Result<V
     }
 }
 
+#[cfg(not(feature = "native"))]
+fn zstd_decompress(_src: &[u8], _cap_hint: Option<usize>, _dict: &[u8]) -> Result<Vec<u8>> {
+    Err(CodecError::Backend("zstd requires native feature".into()))
+}
+
 /// zstd 官方文档给出的最坏情况压缩大小公式。
 /// `ZSTD_COMPRESSBOUND(n) = n + (n >> 8) + (n < 128KB ? ((128KB - n) >> 11) : 0)`
 pub fn zstd_compress_bound(n: usize) -> usize {
@@ -110,10 +123,19 @@ pub fn zstd_compress_bound(n: usize) -> usize {
 
 // ---------- lz4 ----------
 
+#[cfg(feature = "native")]
+fn lz4_compress_bound(src_len: usize) -> usize {
+    lz4::block::compress_bound(src_len).unwrap_or(src_len.saturating_mul(2)) + 8
+}
+
+#[cfg(not(feature = "native"))]
+fn lz4_compress_bound(src_len: usize) -> usize {
+    src_len + (src_len / 255) + 24
+}
+
+#[cfg(feature = "native")]
 fn lz4_compress(src: &[u8], level: u8) -> Result<Vec<u8>> {
-    // 上游 lz4 1.10.0 的 LZ4_compress_HC 对空输入 (srcSize=0) 会段错误
-    // (已用 vendored C 源码最小复现确认)。空输入改走 DEFAULT 模式:
-    // 非 HC 路径无此问题, 且块格式仍完全由 lz4 crate 生成, 解压侧无特判。
+    // 上游 lz4 1.10.0 的 LZ4_compress_HC 对空输入 (srcSize=0) 会段错误。
     if src.is_empty() {
         return lz4::block::compress(src, Some(lz4::block::CompressionMode::DEFAULT), true)
             .map_err(|e| CodecError::Backend(e.to_string()));
@@ -131,9 +153,20 @@ fn lz4_compress(src: &[u8], level: u8) -> Result<Vec<u8>> {
     lz4::block::compress(src, Some(mode), true).map_err(|e| CodecError::Backend(e.to_string()))
 }
 
+#[cfg(not(feature = "native"))]
+fn lz4_compress(_src: &[u8], _level: u8) -> Result<Vec<u8>> {
+    Err(CodecError::Backend("lz4 requires native feature".into()))
+}
+
+#[cfg(feature = "native")]
 fn lz4_decompress(src: &[u8]) -> Result<Vec<u8>> {
     // compress 时 prepend_size=true, 这里传 None 由块前缀自描述。
     lz4::block::decompress(src, None).map_err(|e| CodecError::Backend(e.to_string()))
+}
+
+#[cfg(not(feature = "native"))]
+fn lz4_decompress(_src: &[u8]) -> Result<Vec<u8>> {
+    Err(CodecError::Backend("lz4 requires native feature".into()))
 }
 
 // ---------- deflate ----------
@@ -166,24 +199,61 @@ fn deflate_decompress(src: &[u8], cap_hint: Option<usize>) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+// ---------- brotli ----------
+
+fn brotli_compress(src: &[u8], level: u8) -> Result<Vec<u8>> {
+    use std::io::Write;
+    let mut out = Vec::with_capacity(src.len() / 2 + 64);
+    {
+        let mut enc = brotli::CompressorWriter::new(&mut out, 4096, level as u32, 22);
+        enc.write_all(src)?;
+        enc.flush()?;
+    }
+    Ok(out)
+}
+
+fn brotli_decompress(src: &[u8], cap_hint: Option<usize>) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut dec = brotli::Decompressor::new(src, 4096);
+    let mut out = Vec::new();
+    match cap_hint {
+        Some(cap) => {
+            dec.take(cap as u64 + 1).read_to_end(&mut out)?;
+            if out.len() > cap {
+                return Err(CodecError::Corrupt("解压结果超出帧头声明长度"));
+            }
+        }
+        None => {
+            dec.read_to_end(&mut out)?;
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn all_codecs() -> [(Codec, u8); 4] {
-        [
+    fn all_codecs() -> Vec<(Codec, u8)> {
+        let mut v = vec![
             (Codec::Store, 0),
-            (Codec::Zstd, 1),
-            (Codec::Lz4, 2),
             (Codec::Deflate, 3),
-        ]
+            (Codec::Brotli, 4),
+        ];
+        #[cfg(feature = "native")]
+        {
+            v.push((Codec::Zstd, 1));
+            v.push((Codec::Lz4, 2));
+        }
+        v
     }
 
     fn sample() -> Vec<u8> {
-        // 高度可压的伪文本。
         let mut v = Vec::new();
         for i in 0..100_000u32 {
-            v.extend_from_slice(format!("log-line-{}: user=active score={}\n", i % 997, i % 13).as_bytes());
+            v.extend_from_slice(
+                format!("log-line-{}: user=active score={}\n", i % 997, i % 13).as_bytes(),
+            );
         }
         v
     }
@@ -208,7 +278,12 @@ mod tests {
                 continue;
             }
             let comp = compress_raw(codec, 6, &data, &[]).unwrap();
-            assert!(comp.len() < data.len() / 4, "{codec:?} 压缩比异常: {} -> {}", data.len(), comp.len());
+            assert!(
+                comp.len() < data.len() / 4,
+                "{codec:?} 压缩比异常: {} -> {}",
+                data.len(),
+                comp.len()
+            );
         }
     }
 
@@ -223,15 +298,18 @@ mod tests {
 
     #[test]
     fn unsupported_backends_reject_dict() {
-        // 合法性校验发生在进后端之前, 因此任意非空字节即可触发拒绝。
         let target = b"IMGHEADER-mock-jpeg-variant\n".to_vec();
-        for c in [Codec::Lz4, Codec::Deflate, Codec::Store] {
+        for c in [Codec::Lz4, Codec::Deflate, Codec::Brotli, Codec::Store] {
             let err = compress_raw(c, 3, &target, &[0x01, 0x02, 0x03]).unwrap_err();
-            assert!(matches!(err, CodecError::UnsupportedDict { .. }), "{c:?} 应拒绝字典, 实际: {err}");
+            assert!(
+                matches!(err, CodecError::UnsupportedDict { .. }),
+                "{c:?} 应拒绝字典, 实际: {err}"
+            );
             assert!(decompress_raw(c, &target, Some(target.len()), &[0x01]).is_err());
         }
     }
 
+    #[cfg(feature = "native")]
     #[test]
     fn lz4_level_segments_differ() {
         let data = sample();
@@ -248,14 +326,19 @@ mod tests {
             for level in [1u8, 6, 19] {
                 let bound = compress_bound(codec, data.len());
                 let comp = compress_raw(codec, level, &data, &[]).unwrap();
-                assert!(comp.len() <= bound, "{codec:?} level={level} 超出 bound: {} > {}", comp.len(), bound);
+                assert!(
+                    comp.len() <= bound,
+                    "{codec:?} level={level} 超出 bound: {} > {}",
+                    comp.len(),
+                    bound
+                );
             }
         }
     }
 
+    #[cfg(feature = "native")]
     #[test]
     fn lz4_empty_input_all_levels_regression() {
-        // 回归: 上游 lz4 1.10.0 LZ4_compress_HC 空输入段错误, 封装层已短路。
         for level in 1..=19u8 {
             let comp = compress_raw(Codec::Lz4, level, &[], &[]).unwrap();
             let back = decompress_raw(Codec::Lz4, &comp, Some(0), &[]).unwrap();
@@ -264,10 +347,15 @@ mod tests {
     }
 
     #[test]
-    fn deflate_corrupt_rejected() {
+    fn deflate_and_brotli_corrupt_rejected() {
         let comp = compress_raw(Codec::Deflate, 6, b"hello world hello world", &[]).unwrap();
         let mut corrupt = comp.clone();
         corrupt[2] ^= 0xff;
         assert!(deflate_decompress(&corrupt, None).is_err());
+
+        let bcomp = compress_raw(Codec::Brotli, 6, b"hello world hello world", &[]).unwrap();
+        let mut bcorrupt = bcomp.clone();
+        bcorrupt[0] ^= 0xff;
+        assert!(brotli_decompress(&bcorrupt, Some(23)).is_err());
     }
 }

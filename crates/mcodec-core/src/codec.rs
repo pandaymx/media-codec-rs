@@ -4,6 +4,7 @@
 //! - `Zstd`   : 1~19 直传 zstd 压缩级
 //! - `Lz4`    : 1~3 走 LZ4 Fast (加速系数 1/4/16), 4~19 走 LZ4 HC (level-3)
 //! - `Deflate`: 1~19 收敛到 zlib 的 1~9
+//! - `Brotli` : 1~19 单调映射到 brotli 的 1~11
 //! - `Store`  : 只封帧不压缩 (用于已压缩媒体的直通)
 
 use crate::error::{CodecError, Result};
@@ -27,6 +28,8 @@ pub enum Codec {
     Lz4 = 2,
     /// deflate/zlib, 兼容存量系统。
     Deflate = 3,
+    /// brotli, 纯 Rust 实现 (Web/文本/JSON 高压缩比)。
+    Brotli = 4,
 }
 
 impl Codec {
@@ -37,6 +40,7 @@ impl Codec {
             1 => Ok(Codec::Zstd),
             2 => Ok(Codec::Lz4),
             3 => Ok(Codec::Deflate),
+            4 => Ok(Codec::Brotli),
             other => Err(CodecError::InvalidCodec(other)),
         }
     }
@@ -48,6 +52,7 @@ impl Codec {
             Codec::Zstd => 3,
             Codec::Lz4 => 1,
             Codec::Deflate => 6,
+            Codec::Brotli => 4,
         }
     }
 
@@ -63,6 +68,10 @@ impl Codec {
             Codec::Zstd => level.clamp(MIN_LEVEL, MAX_LEVEL),
             Codec::Lz4 => level.clamp(MIN_LEVEL, MAX_LEVEL),
             Codec::Deflate => level.clamp(MIN_LEVEL, MAX_LEVEL).min(9),
+            Codec::Brotli => {
+                (((level.clamp(MIN_LEVEL, MAX_LEVEL) - 1) as u16 * 10 + 9) / 18 + 1).clamp(1, 11)
+                    as u8
+            }
         }
     }
 }
@@ -78,11 +87,11 @@ mod tests {
 
     #[test]
     fn codec_ids_roundtrip() {
-        for id in [0u8, 1, 2, 3] {
+        for id in [0u8, 1, 2, 3, 4] {
             let c = Codec::from_id(id).unwrap();
             assert_eq!(c as u8, id);
         }
-        assert!(Codec::from_id(4).is_err());
+        assert!(Codec::from_id(5).is_err());
         assert!(Codec::from_id(255).is_err());
     }
 
@@ -92,6 +101,9 @@ mod tests {
         assert_eq!(Codec::Deflate.map_level(1), 1);
         assert_eq!(Codec::Zstd.map_level(19), 19);
         assert_eq!(Codec::Lz4.map_level(200), 19);
+        assert_eq!(Codec::Brotli.map_level(1), 1);
+        assert_eq!(Codec::Brotli.map_level(6), 4);
+        assert_eq!(Codec::Brotli.map_level(19), 11);
         assert_eq!(Codec::Store.map_level(9), 0);
     }
 
@@ -100,6 +112,7 @@ mod tests {
         assert!(Codec::Zstd.supports_dict());
         assert!(!Codec::Lz4.supports_dict());
         assert!(!Codec::Deflate.supports_dict());
+        assert!(!Codec::Brotli.supports_dict());
         assert!(!Codec::Store.supports_dict());
     }
 }

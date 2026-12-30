@@ -9,7 +9,7 @@ plugins {
 }
 
 group = 'io.github.pandaymx'
-version = project.findProperty('mcodecVersion') ?: '1.0.0'
+version = project.findProperty('mcodecVersion') ?: '1.1.0'
 
 java {
     sourceCompatibility = JavaVersion.VERSION_1_8

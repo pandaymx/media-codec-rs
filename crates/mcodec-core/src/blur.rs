@@ -97,18 +97,19 @@ fn pixelate(img: &image::DynamicImage, d: u32) -> image::DynamicImage {
 }
 
 
-/// 图片打码: 模糊后输出 WebP。
-///
-/// * 输入: PNG / JPEG / WebP (按魔数识别, 与扩展名无关)。
-/// * 输出: 有损 WebP (`opts.quality`)。
-pub fn blur_image(data: &[u8], opts: BlurOptions) -> Result<Vec<u8>> {
+/// Blur/pixelate an image and return the resulting [`image::DynamicImage`].
+pub fn blur_image_to_dynamic(data: &[u8], opts: BlurOptions) -> Result<image::DynamicImage> {
     let kind = sniff(data);
     match kind {
-        MediaKind::Jpeg | MediaKind::Png | MediaKind::Webp => {}
+        MediaKind::Jpeg
+        | MediaKind::Png
+        | MediaKind::Webp
+        | MediaKind::Bmp
+        | MediaKind::Tiff => {}
         _ => {
             return Err(CodecError::UnsupportedTranscode {
                 from: kind,
-                detail: "打码仅支持 PNG/JPEG/WebP 输入",
+                detail: "打码仅支持 PNG/JPEG/WebP/BMP/TIFF 输入",
             })
         }
     }
@@ -116,15 +117,15 @@ pub fn blur_image(data: &[u8], opts: BlurOptions) -> Result<Vec<u8>> {
         return Err(CodecError::InvalidArg("sigma_div 必须为正数"));
     }
     if let Some(s) = opts.sigma
-        && !(s.is_finite() && s > 0.0) {
-            return Err(CodecError::InvalidArg("sigma 须为正数 (不指定则用 sigma_div 自适应)"));
-        }
+        && !(s.is_finite() && s > 0.0)
+    {
+        return Err(CodecError::InvalidArg("sigma 须为正数 (不指定则用 sigma_div 自适应)"));
+    }
     if !(opts.quality.is_finite()) {
         return Err(CodecError::InvalidArg("quality 必须为有限数"));
     }
 
-    let img =
-        crate::media::decode_oriented_image(data, true)?;
+    let img = crate::media::decode_oriented_image(data, true)?;
     let blurred = match opts.mode {
         BlurMode::Gaussian => img.fast_blur(resolve_sigma(&img, &opts)),
         BlurMode::Pixelate => pixelate(&img, block_size(&opts)),
@@ -132,10 +133,42 @@ pub fn blur_image(data: &[u8], opts: BlurOptions) -> Result<Vec<u8>> {
             pixelate(&img, block_size(&opts)).fast_blur(resolve_sigma(&img, &opts))
         }
     };
+    Ok(blurred)
+}
 
-    let encoder = webp::Encoder::from_image(&blurred)
-        .map_err(|e| CodecError::Backend(format!("创建 WebP 编码器失败: {e}")))?;
-    Ok(encoder.encode(opts.quality.clamp(0.0, 100.0)).to_vec())
+/// Blur/pixelate an image and encode into the requested [`crate::media::OutputFormat`].
+pub fn blur_image_with_format(
+    data: &[u8],
+    opts: BlurOptions,
+    format: crate::media::OutputFormat,
+) -> Result<Vec<u8>> {
+    let blurred = blur_image_to_dynamic(data, opts)?;
+    let (bytes, _) = crate::media::encode_prepared_image(
+        blurred,
+        crate::media::TranscodeOptions {
+            format,
+            quality: opts.quality,
+            lossless: cfg!(not(feature = "native"))
+                && matches!(format, crate::media::OutputFormat::Webp | crate::media::OutputFormat::Png),
+            ..Default::default()
+        },
+    )?;
+    Ok(bytes)
+}
+
+/// 图片打码: 模糊后输出 WebP (非 `native` 构建如 WASM 回退无损 PNG)。
+///
+/// * 输入: PNG / JPEG / WebP / BMP / TIFF (按魔数识别, 与扩展名无关)。
+/// * 输出: 有损 WebP (`opts.quality`) 或 PNG。
+pub fn blur_image(data: &[u8], opts: BlurOptions) -> Result<Vec<u8>> {
+    #[cfg(feature = "native")]
+    {
+        blur_image_with_format(data, opts, crate::media::OutputFormat::Webp)
+    }
+    #[cfg(not(feature = "native"))]
+    {
+        blur_image_with_format(data, opts, crate::media::OutputFormat::Png)
+    }
 }
 
 #[cfg(test)]

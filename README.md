@@ -3,58 +3,92 @@
 [![License](https://img.shields.io/badge/License-MITNC--1.0-orange.svg)](LICENSE)
 [![CI](https://github.com/pandaymx/media-codec-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/pandaymx/media-codec-rs/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/pandaymx/media-codec-rs)](https://github.com/pandaymx/media-codec-rs/releases)
+[![Playground](https://img.shields.io/badge/WASM%20Playground-Live-38bdf8.svg)](https://pandaymx.github.io/media-codec-rs/)
 [![Android 16KB](https://img.shields.io/badge/Android-16KB%20Page%20Aligned-3DDC84.svg)](#artifacts--packages)
 
-**[English](README.md) | [简体中文](README.zh-CN.md)**
+**[English](README.md) | [简体中文](README.zh-CN.md)** · **[Live WebAssembly Playground (Zero Upload)](https://pandaymx.github.io/media-codec-rs/)**
 
-A cross-platform **Rust media & data compression engine** with C ABI, JVM JNI, Android 16 KB page-size-aligned AAR, and CLI frontends. Zero external runtime system library dependencies (`zstd`, `lz4`, `libwebp` compiled from source via `cc`; `AVIF` via pure-Rust `ravif`; `PNG` quantization via `NeuQuant`).
+A cross-platform **Rust media & data compression engine** with C ABI, Fat Multi-Platform JVM JAR, Android 16 KB page-size-aligned AAR, multithreaded batch CLI, and a pure-Rust **WebAssembly** frontend. Zero runtime system library dependencies (`zstd`, `lz4`, `libwebp` compiled from source via `cc` under the `native` feature; pure-Rust `brotli`, `deflate`, `ravif`, `moxcms`, `fast_image_resize`, `ssimulacra2`, and `NeuQuant` run natively and in WASM).
+
+## What's New in v1.1.0
+
+- **Color & Safety**: Embedded RGB ICC profile → sRGB conversion (`moxcms`) prevents Display P3 wash-out on metadata strip; `DecodeLimits` decompression bomb guard (`16384×16384`, `64 MP`, `512 MiB` default); added `BMP` and `TIFF` input support.
+- **Perceptual Quality & PNG**: Pure-Rust `SSIMULACRA2` scoring (`mcodec score`) and perceptual auto-quality search (`--min-ssim` for `WebP` / `JPEG` / `PNG`); lossless PNG auto-reduction (exact 1/2/4/8-bit indexed + Grayscale/GrayAlpha/RGB/RGBA + multi-filter); Floyd-Steinberg dithering (`--png-dither`) for quantized PNG.
+- **Performance & Batch CLI**: SIMD-accelerated resizing (`fast_image_resize`) with alpha premultiplication; multithreaded directory batching (`-j / --jobs`, `--dry-run`, `--json`) for `mcodec t` and `mcodec crop`.
+- **Data & Streaming**: Pure-Rust **`Brotli`** codec (`codec=4`) and chunked **`MCS1`** streaming format (`--stream --chunk-kb`) with per-chunk CRC32 & Store fallback.
+- **Smart Crop & Animated WebP**: End-to-end focal-point crop & export (`mcodec crop`, C ABI `mcodec_smart_crop_image`, JNI `smartCropImage`, WASM); GIF/APNG consecutive duplicate frame merging (`dedup_frames`) and `--max-fps` frame-rate capping.
+- **WebAssembly & Multi-Platform**: Pure-Rust `mcodec-wasm` crate + interactive local-only GitHub Pages playground, plus Release matrix for `linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `windows-x86_64`, and Android `arm64-v8a`/`x86_64`.
 
 ## Capabilities
 
 | Category | Features |
 | :--- | :--- |
-| **Generic Data Framing (`MCF1`)** | Unified compression level `1..=19` across `Zstd`, `LZ4`, `Deflate`, and `Store`. Automatic fallback to `Store` when compression does not shrink output, decompression bomb guard (`4 GiB` cap), and CRC32 dictionary verification. |
-| **Media Sniffing & Dictionary Batch** | Magic-byte detection for 22 already-compressed formats (`JPEG`, `PNG`, `GIF`, `WebP`, `AVIF`, `HEIC`, `MP4`, `MOV`, `MKV`, `WebM`, `MP3`, `FLAC`, `OGG`, `WAV`, `ZIP` family, `7z`, `Gzip`, `Zstd`, `XZ`, `Bzip2`, `WOFF2`). `auto` mode passes media straight through without wasting CPU. Zstd dictionary training (`train`) for homogeneous batches (thumbnails, screenshots). |
-| **Multi-Format Static Image Compression** | Accepts `PNG` / `JPEG` / `WebP` input and outputs **`WebP`** (lossy/lossless), **`AVIF`** (pure-Rust `ravif`, configurable speed `1..=10`), **`JPEG`** (alpha flattened onto white), or **`PNG`** (lossless `High + Adaptive` or **NeuQuant indexed quantization** `2..=256` colors with `tRNS` alpha preservation). |
-| **EXIF Auto-Orient & Privacy Strip** | Automatically bakes EXIF orientation into decoded pixels (`auto_orient`, default `true`) and strips EXIF/GPS/camera/text metadata on re-encode across static image codecs. |
-| **Proportional Resize & Target Budget** | Lanczos3 longest-edge cap (`max_side`, never upscales) and binary-search file-size budget (`target_kb`) for `WebP`, `AVIF`, `JPEG`, and quantized `PNG`. |
-| **Animated `GIF` / `APNG` → Animated `WebP`** | Full-color animated WebP assembly via `libwebpmux` (`ANMF` chunks) with frame-disposal compositing, lossless/lossy modes, and uniform `max_side` downscaling — no frame dropping. |
-| **Motion Photo Recompression** | Splits GCamera Motion Photos (`MotionPhoto` Container & legacy `MicroVideo`), recompresses only the still JPEG, preserves the embedded MP4 verbatim, and rewrites XMP offsets cleanly. Detects Samsung SEF and iOS `.livp`. |
-| **Privacy Blur & Media Utilities** | Moderation blur (`Gaussian`, `Pixelate`, `PixelateGaussian` → WebP), dominant color & header gradient wash palette extraction, high-contrast color computation, saliency-based smart focal point crop, and compact `ThumbHash` (~28 bytes) encode/decode to WebP preview. |
+| **Framing (`MCF1` / `MCS1`)** | Unified level `1..=19` across `Zstd`, `LZ4`, `Deflate`, `Brotli`, and `Store`. Single-frame `MCF1` + low-memory chunked `MCS1` streaming with per-chunk CRC32, Store fallback when incompressible, and decompression bomb guards. |
+| **Media Sniffing & Zstd Dict** | Magic-byte detection for 24 formats (22 incompressible media/archive formats + compressible `BMP` and `TIFF`). `auto` passes compressed media straight through; `train` builds Zstd dictionaries for homogeneous batches. |
+| **Static Image Pipeline** | Inputs: `PNG` / `JPEG` / `WebP` / `BMP` / `TIFF`. Outputs: `WebP` (lossy/lossless; lossless-only in WASM), `AVIF` (`ravif`), `JPEG` (alpha flattened to white), and `PNG` (auto-reduced lossless multi-filter or NeuQuant + Floyd-Steinberg quantized with `tRNS` alpha). |
+| **Color, EXIF & Budget** | EXIF orientation baking (`auto_orient`), RGB ICC → sRGB (`moxcms`), metadata stripping, SIMD Lanczos3 `max_side`, `target_kb` budget search, and `SSIMULACRA2` `--min-ssim` search (`WebP`/`JPEG`/`PNG`). |
+| **Animated `GIF` / `APNG` → `WebP`** | `libwebpmux` assembly with frame-disposal compositing, SIMD scaling, duplicate frame merging, and `--max-fps` capping. |
+| **Motion Photo** | Splits GCamera `MotionPhoto` / `MicroVideo`, recompresses only the still JPEG, preserves MP4 verbatim, rewrites XMP offsets. Detects Samsung SEF and iOS `.livp`. |
+| **Smart Crop, Blur, Palette & ThumbHash** | Saliency/skin-tone focal point crop & export, privacy blur (`Gaussian` / `Pixelate` / `PixelateGaussian`), dominant palette + gradient wash + contrast color, and compact `ThumbHash` (~28 B) encode/decode. |
+
+## Measured Benchmarks (Linux `x86_64` release build)
+
+### Data Compression (`1.20 MB` structured log sample, `mcodec bench`)
+
+| Codec | Level | Compressed | Ratio | Encode | Decode |
+| :--- | :---: | ---: | ---: | ---: | ---: |
+| `zstd` | 1 | 210 B | 5,714.3× | 0.23 ms | 0.49 ms |
+| `zstd` | 6 | 209 B | 5,741.6× | 1.60 ms | 0.12 ms |
+| `zstd` | 19 | 195 B | 6,153.8× | 17.07 ms | 0.12 ms |
+| `lz4` | 1 | 4,800 B | 250.0× | 0.22 ms | 0.12 ms |
+| `lz4` | 3 | 4,979 B | 241.0× | 0.17 ms | 0.06 ms |
+| `deflate` | 6 | 3,589 B | 334.4× | 2.06 ms | 0.43 ms |
+| `brotli` | 6 | 83 B | 14,457.8× | 4.18 ms | 0.25 ms |
+| `brotli` | 19 | 83 B | 14,457.8× | 22.47 ms | 0.25 ms |
+
+Streaming `MCS1` (`brotli` level 6, `128 KiB` chunks): `1,200,000 B → 812 B` (`1,477.8×`, 10 chunks, `8.7 ms` enc / `1.6 ms` dec).
+
+### Image Transcoding (`640×480` noisy gradient PNG, `747,337 B`)
+
+| Mode | Output Size | Saved | Time |
+| :--- | ---: | ---: | ---: |
+| `AVIF q65 speed=8` | 16,810 B | 97.8% | 931.6 ms |
+| `WebP q95` (`min_ssim` search ceiling) | 41,592 B | 94.4% | 2,127 ms |
+| `JPEG q80` | 44,413 B | 94.1% | 10.8 ms |
+| `PNG <= 128c dither=0.75` | 74,564 B | 90.0% | 1,026 ms |
+| `Smart Crop 1:1 -> WebP` (`max_side=256`) | 2,900 B | 99.6% | 12.2 ms |
 
 ## Quick Start (CLI)
 
 ```bash
-# Build release CLI & native libraries
 ./scripts/build-desktop.sh
 export PATH="$PWD/dist/desktop/linux-x86_64:$PATH"
 
-# Generic framing (auto passthrough for already-compressed media)
-mcodec c app.log app.log.mcf --level 6
-mcodec d app.log.mcf app.log.out
+# Single-frame MCF1 & chunked MCS1 streaming (auto-detected on decompress)
+mcodec c app.log app.log.mcf --codec brotli --level 6
+mcodec c huge.log huge.mcs --codec zstd --level 6 --stream --chunk-kb 1024
+mcodec d huge.mcs huge.out
 
-# Zstd dictionary training & compression
+# Zstd dictionary training
 mcodec train ./thumbs -o thumbs.dict
 mcodec c thumb01.bin thumb01.mcf --codec zstd --level 9 --dict thumbs.dict
 
-# Sniff format (also detects APNG & Motion Photos)
-mcodec sniff photo.jpg
-
-# Static image compression (EXIF orientation auto-baked & GPS/EXIF stripped)
-mcodec t photo.jpg --format webp --max-side 1440 --target-kb 100
+# Static image transcoding (single file or parallel directory batch)
+mcodec t photo.jpg --format webp --min-ssim 80
 mcodec t photo.jpg --format avif --quality 65 --avif-speed 6
-mcodec t screenshot.png --format png --png-colors 128
-mcodec t screenshot.png --format png --lossless --force
-mcodec t photo.jpg --format same --quality 82 -o photo-clean.jpg
+mcodec t ui.png --format png --png-colors 128 --png-dither 0.75
+mcodec t ui.png --format png --lossless --force
+mcodec t ./photos ./optimized --format webp --min-ssim 78 --jobs 4 --json
 
-# Animated GIF or APNG -> animated WebP
-mcodec t animation.gif --max-side 240 --quality 75
-mcodec t sticker.png --quality 75 -o sticker.webp
+# Animated GIF / APNG -> WebP with FPS cap & automatic duplicate frame merging
+mcodec t anim.gif --max-side 360 --max-fps 15 --quality 75
 
-# Motion Photo (still JPEG recompressed, MP4 kept bit-for-bit)
+# Smart focal-point crop & perceptual scoring
+mcodec crop ./photos ./covers --aspect 1:1 --max-side 1080 --format avif --json
+mcodec score original.png compressed.webp --json
+
+# Motion Photo / Blur / Palette / ThumbHash
 mcodec t motion.jpg --max-side 1440 --target-kb 150
-
-# Blur / Palette / ThumbHash
 mcodec blur sensitive.jpg --mode pixelate-gaussian --div 16 --sigma 24
 mcodec palette avatar.jpg
 mcodec thumbhash cover.jpg -o preview.webp
@@ -62,30 +96,31 @@ mcodec thumbhash cover.jpg -o preview.webp
 
 ## Artifacts & Packages
 
-Every `v*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to publish:
+Every `v*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) across 4 desktop runners + Android:
 
-- **JVM JAR** (embedded `linux-x86_64` JNI library): `io.github.pandaymx:media-codec:<version>`
+- **Fat Multi-Platform JVM JAR** (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `windows-x86_64`): `io.github.pandaymx:media-codec:<version>`
 - **Android AAR** (16 KB ELF page-size aligned `arm64-v8a` + `x86_64`): `io.github.pandaymx:media-codec-android:<version>`
-- **C ABI**: `libmcodec-linux-x86_64.so`, `libmcodec-linux-x86_64.a`, `mcodec.h`
-- **CLI binary**: `mcodec-linux-x86_64`
+- **C ABI & CLI**: binaries & libs for `linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `windows-x86_64` + `mcodec.h`
+- **WebAssembly Playground**: https://pandaymx.github.io/media-codec-rs/ (built cleanly by [`.github/workflows/pages.yml`](.github/workflows/pages.yml))
+
+> **Note on WASM & AVIF**: `mcodec-wasm` builds with zero C dependencies (`default-features = false`). It supports `Brotli` / `Deflate` / `Store`, `AVIF` / `JPEG` / `PNG` / lossless `WebP`, ICC→sRGB, Floyd-Steinberg PNG, smart crop, blur, palette, ThumbHash, and `SSIMULACRA2` for `JPEG`/`PNG`/`WebP`. Lossy `WebP`, `Zstd`, `LZ4`, and animated `WebP` require the `native` feature (`libwebp`/`zstd`/`lz4`). `AVIF` decoding is not included in pure Rust, so `--min-ssim` applies to `WebP`/`JPEG`/`PNG`.
 
 ### Java / Android Usage
 
 ```java
 import io.github.pandaymx.mediacodec.MediaCodec;
 
-byte[] packed = MediaCodec.compressAuto(data, 6);
-byte[] restored = MediaCodec.decompress(packed);
+byte[] br = MediaCodec.compress(data, MediaCodec.CODEC_BROTLI, 6);
+byte[] restored = MediaCodec.decompress(br);
 
-byte[] webp = MediaCodec.transcodeToWebp(imgBytes, 80f, false, 1440, 100);
-byte[] avif = MediaCodec.transcodeToAvif(imgBytes, 65f, 1440, 0);
-byte[] png  = MediaCodec.optimizePng(pngBytes, false, 75f, 0);
-byte[] jpg  = MediaCodec.optimizeJpeg(imgBytes, 82f, 1440, 0);
-byte[] anim = MediaCodec.transcodeAnimToWebp(gifOrApngBytes, 75f, false, 240);
+byte[] webp = MediaCodec.transcodeImageEx(
+    imgBytes, MediaCodec.FMT_WEBP, 80f, false, 1440, 0,
+    true, true, 80f, 256, 0.75f, 6);
+double ssim = MediaCodec.perceptualScore(imgBytes, webp);
 
-MediaCodec.PaletteResult pal = MediaCodec.extractPalette(imgBytes);
-byte[] thumbHash = MediaCodec.encodeThumbHash(imgBytes);
-byte[] preview = MediaCodec.decodeThumbHashToWebp(thumbHash, 80);
+MediaCodec.FocalPointResult focal = MediaCodec.extractFocalPoint(imgBytes);
+byte[] cover = MediaCodec.smartCropImage(imgBytes, 1.0f, MediaCodec.FMT_AVIF, 65f, false, 1080, 0);
+byte[] anim = MediaCodec.transcodeAnimToWebpEx(gifOrApngBytes, 75f, false, 360, 15f);
 ```
 
 ### C ABI Usage
@@ -94,43 +129,35 @@ byte[] preview = MediaCodec.decodeThumbHashToWebp(thumbHash, 80);
 #include "mcodec.h"
 
 size_t out_len = 0;
-int32_t rc = mcodec_transcode_image(
+int32_t rc = mcodec_transcode_image_ex(
     src, src_len,
-    MCODEC_FMT_AVIF, /*quality=*/65.0f, /*lossless=*/0,
+    MCODEC_FMT_JPEG, /*quality=*/80.0f, /*lossless=*/0,
     /*max_side=*/1440, /*target_kb=*/0, /*auto_orient=*/1,
+    /*convert_icc=*/1, /*min_ssim=*/80.0f,
+    /*png_colors=*/256, /*png_dither=*/0.75f, /*avif_speed=*/6,
     dst, dst_cap, &out_len);
 ```
-
-## MCF1 Frame Format
-
-| Offset | Bytes | Field |
-| :---: | :---: | :--- |
-| 0 | 4 | Magic `MCF1` |
-| 4 | 1 | Codec (`0`=Store, `1`=Zstd, `2`=LZ4, `3`=Deflate) |
-| 5 | 1 | Unified level (`1..=19`, `0` for Store) |
-| 6 | 1 | Flags (`bit0`: dictionary used) |
-| 7 | 1 | Reserved |
-| 8 | 8 | `orig_len` (`u64` LE) |
-| 16 | 4 | `dict_id` (CRC32 of dictionary, `0` if unused) |
-| 20 | … | Payload |
 
 ## Project Structure
 
 ```text
 ├── crates/
-│   ├── mcodec-core/   # Core Rust library (framing, codecs, media, anim, motion, blur, palette, smart_crop, thumbhash)
+│   ├── mcodec-core/   # Core library (framing, MCS1 stream, codecs, SIMD resize, ICC, SSIMULACRA2, media, anim, motion, smart_crop, blur, palette, thumbhash)
 │   ├── mcodec-ffi/    # C ABI cdylib/staticlib + include/mcodec.h
-│   ├── mcodec-jni/    # JNI cdylib (JVM & Android 16 KB aligned)
-│   └── mcodec-cli/    # `mcodec` CLI binary
-├── java/              # JVM JAR wrapper & JNI smoke test (io.github.pandaymx:media-codec)
-├── android/           # Android Library AAR module (io.github.pandaymx:media-codec-android)
-└── scripts/           # build-desktop.sh & build-android.sh (NDK r28 + 16 KB ELF check)
+│   ├── mcodec-jni/    # JNI cdylib (multi-platform JVM & Android 16 KB aligned)
+│   ├── mcodec-cli/    # `mcodec` CLI binary (batch rayon + JSON reports)
+│   └── mcodec-wasm/   # Pure-Rust wasm-bindgen crate (zero C dependencies)
+├── web/               # Zero-upload GitHub Pages WebAssembly Playground
+├── java/              # Fat multi-platform JVM JAR & JNI smoke test
+├── android/           # Android Library AAR module (NDK r28, 16 KB page aligned)
+└── scripts/           # build-desktop.sh & build-android.sh
 ```
 
 ## Building & Testing
 
 ```bash
 cargo test --workspace
+cargo build -p mcodec-wasm --target wasm32-unknown-unknown --release
 ./scripts/build-desktop.sh
 (cd java && ../android/gradlew build smoke --no-daemon)
 ./scripts/build-android.sh --abi arm64-v8a,x86_64   # Requires Android NDK r28+

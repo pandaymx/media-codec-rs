@@ -15,15 +15,20 @@ use crate::sniff::{sniff, MediaKind};
 /// ThumbHash 编码允许的最大输入边长 (超出时自动等比缩放到 100 以内)。
 pub const THUMBHASH_MAX_SIDE: u32 = 100;
 
-/// 从编码图片字节流 (PNG / JPEG / WebP / GIF) 生成紧凑 ThumbHash 字节数组。
+/// 从编码图片字节流 (PNG / JPEG / WebP / GIF / BMP / TIFF) 生成紧凑 ThumbHash 字节数组。
 pub fn encode_thumbhash(data: &[u8]) -> Result<Vec<u8>> {
     let kind = sniff(data);
     match kind {
-        MediaKind::Jpeg | MediaKind::Png | MediaKind::Webp | MediaKind::Gif => {}
+        MediaKind::Jpeg
+        | MediaKind::Png
+        | MediaKind::Webp
+        | MediaKind::Gif
+        | MediaKind::Bmp
+        | MediaKind::Tiff => {}
         _ => {
             return Err(CodecError::UnsupportedTranscode {
                 from: kind,
-                detail: "ThumbHash 编码仅支持 PNG/JPEG/WebP/GIF 图片输入",
+                detail: "ThumbHash 编码仅支持 PNG/JPEG/WebP/GIF/BMP/TIFF 图片输入",
             })
         }
     }
@@ -363,6 +368,16 @@ pub fn decode_thumbhash_rgba(hash: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
     Ok((w as u32, h as u32, rgba))
 }
 
+/// Decode a ThumbHash into a compact lossless PNG preview (pure Rust, works in WASM).
+pub fn decode_thumbhash_to_png(hash: &[u8]) -> Result<Vec<u8>> {
+    let (w, h, rgba) = decode_thumbhash_rgba(hash)?;
+    let img = image::RgbaImage::from_raw(w, h, rgba)
+        .ok_or_else(|| CodecError::Backend("构造 ThumbHash RGBA 图像失败".into()))?;
+    let dyn_img = image::DynamicImage::ImageRgba8(img);
+    crate::media::encode_png_lossless(&dyn_img)
+}
+
+#[cfg(feature = "native")]
 /// 将 ThumbHash 字节流解码并直接编码为小尺寸 WebP 预览图。
 pub fn decode_thumbhash_to_webp(hash: &[u8], quality: f32) -> Result<Vec<u8>> {
     if !quality.is_finite() {
@@ -372,11 +387,10 @@ pub fn decode_thumbhash_to_webp(hash: &[u8], quality: f32) -> Result<Vec<u8>> {
     let img = image::RgbaImage::from_raw(w, h, rgba)
         .ok_or_else(|| CodecError::Backend("构造 ThumbHash RGBA 图像失败".into()))?;
     let dyn_img = image::DynamicImage::ImageRgba8(img);
-    let encoder = webp::Encoder::from_image(&dyn_img)
-        .map_err(|e| CodecError::Backend(format!("创建 WebP 编码器失败: {e}")))?;
-    Ok(encoder.encode(quality.clamp(0.0, 100.0)).to_vec())
+    crate::media::encode_webp(&dyn_img, quality, false)
 }
 
+#[cfg(feature = "native")]
 /// [`decode_thumbhash_to_webp`] 的便捷同名别名。
 pub fn thumbhash_to_webp(hash: &[u8], quality: f32) -> Result<Vec<u8>> {
     decode_thumbhash_to_webp(hash, quality)
@@ -417,11 +431,19 @@ mod tests {
         assert!(h < w && h >= 16, "应保留横图比例: {w}x{h}");
         assert_eq!(rgba.len(), (w * h * 4) as usize);
 
-        let webp = decode_thumbhash_to_webp(&hash, 80.0).unwrap();
-        assert_eq!(&webp[..4], b"RIFF");
-        assert_eq!(&webp[8..12], b"WEBP");
-        let decoded = image::load_from_memory(&webp).unwrap();
-        assert_eq!((decoded.width(), decoded.height()), (w, h));
+        let png_prev = decode_thumbhash_to_png(&hash).unwrap();
+        assert_eq!(sniff(&png_prev), MediaKind::Png);
+        let decoded_png = image::load_from_memory(&png_prev).unwrap();
+        assert_eq!((decoded_png.width(), decoded_png.height()), (w, h));
+
+        #[cfg(feature = "native")]
+        {
+            let webp = decode_thumbhash_to_webp(&hash, 80.0).unwrap();
+            assert_eq!(&webp[..4], b"RIFF");
+            assert_eq!(&webp[8..12], b"WEBP");
+            let decoded = image::load_from_memory(&webp).unwrap();
+            assert_eq!((decoded.width(), decoded.height()), (w, h));
+        }
     }
 
     #[test]

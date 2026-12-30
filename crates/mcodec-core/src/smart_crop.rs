@@ -49,15 +49,20 @@ pub struct SmartCropRect {
     pub bias_y: f32,
 }
 
-/// 从编码图片字节流 (PNG / JPEG / WebP / GIF) 提取智能视觉焦点。
+/// 从编码图片字节流 (PNG / JPEG / WebP / GIF / BMP / TIFF) 提取智能视觉焦点。
 pub fn extract_focal_point(data: &[u8]) -> Result<SmartFocalPoint> {
     let kind = sniff(data);
     match kind {
-        MediaKind::Jpeg | MediaKind::Png | MediaKind::Webp | MediaKind::Gif => {}
+        MediaKind::Jpeg
+        | MediaKind::Png
+        | MediaKind::Webp
+        | MediaKind::Gif
+        | MediaKind::Bmp
+        | MediaKind::Tiff => {}
         _ => {
             return Err(CodecError::UnsupportedTranscode {
                 from: kind,
-                detail: "智能焦点提取仅支持 PNG/JPEG/WebP/GIF 图片输入",
+                detail: "智能焦点提取仅支持 PNG/JPEG/WebP/GIF/BMP/TIFF 图片输入",
             })
         }
     }
@@ -65,6 +70,52 @@ pub fn extract_focal_point(data: &[u8]) -> Result<SmartFocalPoint> {
     let img = crate::media::decode_oriented_image(data, true)?;
     let rgba = img.to_rgba8();
     Ok(extract_focal_point_from_image(&rgba))
+}
+
+/// Detect the smart focal point, crop to `target_aspect_ratio` (`width / height`), and encode
+/// according to `opts` (supports `max_side`, `target_kb`, `min_ssim`, `png_dither`, ICC→sRGB).
+pub fn smart_crop_image(
+    data: &[u8],
+    target_aspect_ratio: f32,
+    opts: crate::media::TranscodeOptions,
+) -> Result<(Vec<u8>, SmartFocalPoint, SmartCropRect)> {
+    let kind = sniff(data);
+    match kind {
+        MediaKind::Jpeg
+        | MediaKind::Png
+        | MediaKind::Webp
+        | MediaKind::Bmp
+        | MediaKind::Tiff => {}
+        _ => {
+            return Err(CodecError::UnsupportedTranscode {
+                from: kind,
+                detail: "smart crop only supports PNG/JPEG/WebP/BMP/TIFF input",
+            })
+        }
+    }
+    if !target_aspect_ratio.is_finite() || target_aspect_ratio <= 0.0 {
+        return Err(CodecError::InvalidArg("target_aspect_ratio must be finite and > 0"));
+    }
+    crate::media::validate_transcode_options(&opts)?;
+
+    let (img, _) = crate::media::decode_oriented_image_with_options(
+        data,
+        opts.auto_orient,
+        opts.convert_icc_to_srgb,
+        crate::media::DecodeLimits::default(),
+    )?;
+    let rgba = img.to_rgba8();
+    let focal = extract_focal_point_from_image(&rgba);
+    let rect = calculate_smart_crop_rect(
+        img.width(),
+        img.height(),
+        target_aspect_ratio,
+        focal.focus_x,
+        focal.focus_y,
+    );
+    let cropped = img.crop_imm(rect.x, rect.y, rect.width, rect.height);
+    let (bytes, _) = crate::media::encode_prepared_image(cropped, opts)?;
+    Ok((bytes, focal, rect))
 }
 
 /// 直接从 RGBA 像素缓冲区提取智能视觉焦点 (`rgba.len()` 必须等于 `width * height * 4`)。
@@ -372,5 +423,31 @@ mod tests {
         assert!(!focal.is_portrait_subject);
         assert!((focal.focus_x - 0.5).abs() < 0.08);
         assert!((focal.focus_y - 0.5).abs() < 0.08);
+    }
+
+    #[test]
+    fn smart_crop_image_exports_aspect_and_max_side() {
+        let png = crate::media::tests::helper_png(160, 90);
+        for fmt in [
+            crate::media::OutputFormat::Jpeg,
+            crate::media::OutputFormat::Png,
+            #[cfg(feature = "native")]
+            crate::media::OutputFormat::Webp,
+        ] {
+            let (out, focal, rect) = smart_crop_image(
+                &png,
+                1.0,
+                crate::media::TranscodeOptions {
+                    format: fmt,
+                    max_side: Some(64),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(rect.width, rect.height);
+            assert!((0.0..=1.0).contains(&focal.focus_x));
+            let decoded = image::load_from_memory(&out).unwrap();
+            assert_eq!((decoded.width(), decoded.height()), (64, 64));
+        }
     }
 }
