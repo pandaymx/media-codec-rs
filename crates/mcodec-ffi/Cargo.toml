@@ -1,0 +1,19 @@
+[package]
+name = "mcodec-ffi"
+description = "C ABI (cdylib / staticlib) bindings for media-codec-rs."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+name = "mcodec"
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+mcodec-core = { path = "../mcodec-core" }
+
+[package.metadata.notes]
+header = "C header: include/mcodec.h"

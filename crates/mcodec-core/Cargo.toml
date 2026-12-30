@@ -1,0 +1,21 @@
+[package]
+name = "mcodec-core"
+description = "Cross-platform Rust media & data compression core: unified Zstd/LZ4/Deflate framing, media sniffing, dictionary compression, WebP/AVIF/JPEG/quantized-PNG transcoding with EXIF auto-orient & strip, GIF/APNG animated WebP, Motion Photo, blur, palette & ThumbHash."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+crc32fast = { workspace = true }
+zstd = { workspace = true }
+lz4 = { workspace = true }
+flate2 = { workspace = true }
+image = { workspace = true }
+png = { workspace = true }
+color_quant = { workspace = true }
+webp = { workspace = true }
+libwebp-sys = { workspace = true }

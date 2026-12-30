@@ -1,0 +1,577 @@
+//! C ABI exports for `media-codec-rs` (`mcodec.h`).
+
+use std::os::raw::{c_char, c_int};
+
+use mcodec_core::{AnimTranscodeOptions, Codec, CodecError, OutputFormat, TranscodeOptions};
+
+pub mod err {
+    pub const OK: i32 = 0;
+    pub const INVALID_ARG: i32 = -1;
+    pub const INVALID_CODEC: i32 = -2;
+    pub const OUTPUT_TOO_SMALL: i32 = -3;
+    pub const CORRUPT: i32 = -4;
+    pub const LIMIT_EXCEEDED: i32 = -5;
+    pub const UNSUPPORTED_DICT: i32 = -6;
+    pub const BACKEND: i32 = -7;
+    pub const IO: i32 = -8;
+    pub const UNSUPPORTED_TRANSCODE: i32 = -9;
+    pub const UNSUPPORTED_MOTION: i32 = -10;
+}
+
+pub fn error_code(e: &CodecError) -> i32 {
+    match e {
+        CodecError::InvalidCodec(_) => err::INVALID_CODEC,
+        CodecError::InvalidLevel { .. } | CodecError::InvalidArg(_) => err::INVALID_ARG,
+        CodecError::OutputTooSmall { .. } => err::OUTPUT_TOO_SMALL,
+        CodecError::Corrupt(_) => err::CORRUPT,
+        CodecError::OutputLimitExceeded { .. } => err::LIMIT_EXCEEDED,
+        CodecError::UnsupportedDict { .. } => err::UNSUPPORTED_DICT,
+        CodecError::UnsupportedTranscode { .. } => err::UNSUPPORTED_TRANSCODE,
+        CodecError::UnsupportedMotion { .. } => err::UNSUPPORTED_MOTION,
+        CodecError::Backend(_) => err::BACKEND,
+        CodecError::Io(_) => err::IO,
+    }
+}
+
+fn codec_from_id(id: c_int) -> Result<Codec, i32> {
+    let id = u8::try_from(id).map_err(|_| err::INVALID_CODEC)?;
+    Codec::from_id(id).map_err(|_| err::INVALID_CODEC)
+}
+
+unsafe fn write_output(data: &[u8], dst: *mut u8, dst_cap: usize, out_len: *mut usize) -> c_int {
+    unsafe {
+        if data.len() > dst_cap {
+            *out_len = data.len();
+            return err::OUTPUT_TOO_SMALL;
+        }
+        std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+        *out_len = data.len();
+        err::OK
+    }
+}
+
+/// # Safety
+/// `dst` and `out_len` must be valid writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mcodec_compress(
+    src: *const u8,
+    src_len: usize,
+    codec_id: c_int,
+    level: c_int,
+    dict: *const u8,
+    dict_len: usize,
+    dst: *mut u8,
+    dst_cap: usize,
+    out_len: *mut usize,
+) -> c_int {
+    unsafe {
+        compress_impl(src, src_len, codec_id, level, dict, dict_len, dst, dst_cap, out_len, false)
+    }
+}
+
+/// # Safety
+/// `dst` and `out_len` must be valid writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mcodec_compress_auto(
+    src: *const u8,
+    src_len: usize,
+    _codec_id: c_int,
+    level: c_int,
+    dict: *const u8,
+    dict_len: usize,
+    dst: *mut u8,
+    dst_cap: usize,
+    out_len: *mut usize,
+) -> c_int {
+    unsafe {
+        compress_impl(src, src_len, 1, level, dict, dict_len, dst, dst_cap, out_len, true)
+    }
+}
+
+/// # Safety
+/// `src`, `dst`, and `out_len` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mcodec_decompress(
+    src: *const u8,
+    src_len: usize,
+    dict: *const u8,
+    dict_len: usize,
+    dst: *mut u8,
+    dst_cap: usize,
+    out_len: *mut usize,
+) -> c_int {
+    unsafe {
+        if src.is_null() || dst.is_null() || out_len.is_null() {
+            return err::INVALID_ARG;
+        }
+        let src_slice = if src_len == 0 { &[][..] } else { std::slice::from_raw_parts(src, src_len) };
+        let dict_slice = if dict.is_null() || dict_len == 0 {
+            None
+        } else {
+            Some(std::slice::from_raw_parts(dict, dict_len))
+        };
+        let h = match mcodec_core::frame::parse_header(src_slice) {
+            Ok(h) => h,
+            Err(e) => return error_code(&e),
+        };
+        let need = h.orig_len.min(usize::MAX as u64) as usize;
+        if need > dst_cap {
+            *out_len = need;
+            return err::OUTPUT_TOO_SMALL;
+        }
+        match mcodec_core::decompress(src_slice, dict_slice) {
+            Ok(out) => write_output(&out, dst, dst_cap, out_len),
+            Err(e) => error_code(&e),
+        }
+    }
+}
+
+/// # Safety
+/// `src` and `out_len` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mcodec_original_len(
+    src: *const u8,
+    src_len: usize,
+    out_len: *mut u64,
+) -> c_int {
+    unsafe {
+        if src.is_null() || out_len.is_null() || src_len == 0 {
+            return err::INVALID_ARG;
+        }
+        let src_slice = std::slice::from_raw_parts(src, src_len);
+        match mcodec_core::original_len(src_slice) {
+            Ok(len) => {
+                *out_len = len;
+                err::OK
+            }
+            Err(e) => error_code(&e),
+        }
+    }
+}
+
+/// # Safety
+/// `out_kind`/`out_compressible` may be null individually.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mcodec_sniff(
+    src: *const u8,
+    src_len: usize,
+    out_kind: *mut c_int,
+    out_compressible: *mut c_int,
+) -> c_int {
+    unsafe {
+        if src.is_null() || (out_kind.is_null() && out_compressible.is_null()) {
+            return err::INVALID_ARG;
+        }
+        let src_slice = std::slice::from_raw_parts(src, src_len);
+        let kind = mcodec_core::sniff(src_slice);
+        if !out_kind.is_null() {
+            *out_kind = kind as i32;
+        }
+        if !out_compressible.is_null() {
+            *out_compressible = if kind.is_incompressible() { 0 } else { 1 };
+        }
+        err::OK
+    }
+}
+
+/// # Safety
+/// `out_bound` must be a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mcodec_compress_bound(
+    codec_id: c_int,
+    src_len: usize,
+    out_bound: *mut usize,
+) -> c_int {
+    unsafe {
+        if out_bound.is_null() {
+            return err::INVALID_ARG;
+        }
+        let codec = match codec_from_id(codec_id) {
+            Ok(c) => c,
+            Err(code) => return code,
+        };
+        *out_bound = mcodec_core::compress_bound(codec, src_len);
+        err::OK
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mcodec_version() -> *const c_char {
+    concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr() as *const c_char
+}
+
+/// Transcode/optimize a static image (`PNG`/`JPEG`/`WebP`) to `WebP`/`AVIF`/`JPEG`/`PNG`.
+///
+/// # Safety
+/// `src`, `dst`, and `out_len` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mcodec_transcode_image(
+    src: *const u8,
+    src_len: usize,
+    format: c_int,
+    quality: f32,
+    lossless: c_int,
+    max_side: u32,
+    target_kb: u32,
+    auto_orient: c_int,
+    dst: *mut u8,
+    dst_cap: usize,
+    out_len: *mut usize,
+) -> c_int {
+    unsafe {
+        if src.is_null() || dst.is_null() || out_len.is_null() || src_len == 0 {
+            return err::INVALID_ARG;
+        }
+        let fmt_id = match u8::try_from(format) {
+            Ok(id) => id,
+            Err(_) => return err::INVALID_CODEC,
+        };
+        let fmt = match OutputFormat::from_id(fmt_id) {
+            Ok(f) => f,
+            Err(e) => return error_code(&e),
+        };
+        let src_slice = std::slice::from_raw_parts(src, src_len);
+        let opts = TranscodeOptions {
+            format: fmt,
+            quality,
+            lossless: lossless != 0,
+            max_side: if max_side == 0 { None } else { Some(max_side) },
+            target_kb: if target_kb == 0 { None } else { Some(target_kb) },
+            auto_orient: auto_orient != 0,
+            ..TranscodeOptions::default()
+        };
+        match mcodec_core::transcode_image(src_slice, opts) {
+            Ok(out) => write_output(&out, dst, dst_cap, out_len),
+            Err(e) => error_code(&e),
+        }
+    }
+}
+
+/// Transcode animated `GIF` or `APNG` into animated `WebP`.
+///
+/// # Safety
+/// `src`, `dst`, and `out_len` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mcodec_transcode_anim_to_webp(
+    src: *const u8,
+    src_len: usize,
+    quality: f32,
+    lossless: c_int,
+    max_side: u32,
+    dst: *mut u8,
+    dst_cap: usize,
+    out_len: *mut usize,
+) -> c_int {
+    unsafe {
+        if src.is_null() || dst.is_null() || out_len.is_null() || src_len == 0 {
+            return err::INVALID_ARG;
+        }
+        let src_slice = std::slice::from_raw_parts(src, src_len);
+        let opts = AnimTranscodeOptions {
+            quality,
+            lossless: lossless != 0,
+            max_side: if max_side == 0 { None } else { Some(max_side) },
+        };
+        match mcodec_core::transcode_anim_to_webp(src_slice, opts) {
+            Ok(out) => write_output(&out, dst, dst_cap, out_len),
+            Err(e) => error_code(&e),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct McPalette {
+    pub dominant_argb: u32,
+    pub header_wash_hue: f32,
+    pub wash_top_argb: u32,
+    pub wash_mid_argb: u32,
+    pub contrast_argb: u32,
+    pub content_text_argb: u32,
+}
+
+/// # Safety
+/// `src` and `out_palette` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mcodec_extract_palette(
+    src: *const u8,
+    src_len: usize,
+    out_palette: *mut McPalette,
+) -> c_int {
+    unsafe {
+        if src.is_null() || out_palette.is_null() || src_len == 0 {
+            return err::INVALID_ARG;
+        }
+        let src_slice = std::slice::from_raw_parts(src, src_len);
+        match mcodec_core::extract_palette(src_slice) {
+            Ok(p) => {
+                *out_palette = McPalette {
+                    dominant_argb: p.dominant_argb,
+                    header_wash_hue: p.header_wash_hue,
+                    wash_top_argb: p.wash_top_argb,
+                    wash_mid_argb: p.wash_mid_argb,
+                    contrast_argb: p.contrast_argb,
+                    content_text_argb: p.content_text_argb,
+                };
+                err::OK
+            }
+            Err(e) => error_code(&e),
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mcodec_color_to_contrast(
+    argb: u32,
+    hue_offset: f32,
+    contrast_factor: f32,
+) -> u32 {
+    mcodec_core::color_to_contrast(argb, hue_offset, contrast_factor)
+}
+
+/// # Safety
+/// `src`, `dst`, and `out_len` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mcodec_encode_thumbhash(
+    src: *const u8,
+    src_len: usize,
+    dst: *mut u8,
+    dst_cap: usize,
+    out_len: *mut usize,
+) -> c_int {
+    unsafe {
+        if src.is_null() || dst.is_null() || out_len.is_null() || src_len == 0 {
+            return err::INVALID_ARG;
+        }
+        let src_slice = std::slice::from_raw_parts(src, src_len);
+        match mcodec_core::encode_thumbhash(src_slice) {
+            Ok(hash) => write_output(&hash, dst, dst_cap, out_len),
+            Err(e) => error_code(&e),
+        }
+    }
+}
+
+/// # Safety
+/// `hash`, `dst`, and `out_len` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mcodec_decode_thumbhash_to_webp(
+    hash: *const u8,
+    hash_len: usize,
+    quality: f32,
+    dst: *mut u8,
+    dst_cap: usize,
+    out_len: *mut usize,
+) -> c_int {
+    unsafe {
+        if hash.is_null() || dst.is_null() || out_len.is_null() || hash_len == 0 {
+            return err::INVALID_ARG;
+        }
+        let hash_slice = std::slice::from_raw_parts(hash, hash_len);
+        match mcodec_core::decode_thumbhash_to_webp(hash_slice, quality) {
+            Ok(webp) => write_output(&webp, dst, dst_cap, out_len),
+            Err(e) => error_code(&e),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn compress_impl(
+    src: *const u8,
+    src_len: usize,
+    codec_id: c_int,
+    level: c_int,
+    dict: *const u8,
+    dict_len: usize,
+    dst: *mut u8,
+    dst_cap: usize,
+    out_len: *mut usize,
+    auto: bool,
+) -> c_int {
+    unsafe {
+        if src.is_null() || dst.is_null() || out_len.is_null() {
+            return err::INVALID_ARG;
+        }
+        let codec = match codec_from_id(codec_id) {
+            Ok(c) => c,
+            Err(code) => return code,
+        };
+        let level = match u8::try_from(level) {
+            Ok(l) => l,
+            Err(_) => return err::INVALID_ARG,
+        };
+        let src_slice = if src_len == 0 { &[][..] } else { std::slice::from_raw_parts(src, src_len) };
+        let dict_slice = if dict.is_null() || dict_len == 0 {
+            None
+        } else {
+            Some(std::slice::from_raw_parts(dict, dict_len))
+        };
+        let r = if auto {
+            mcodec_core::compress_auto(level, src_slice, dict_slice)
+        } else {
+            mcodec_core::compress(codec, level, src_slice, dict_slice)
+        };
+        match r {
+            Ok(out) => write_output(&out, dst, dst_cap, out_len),
+            Err(e) => error_code(&e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_webp() -> Vec<u8> {
+        let mut rgba = vec![0u8; 48 * 32 * 4];
+        for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[0] = ((i * 7) % 256) as u8;
+            px[1] = 180;
+            px[2] = ((i * 13) % 256) as u8;
+            px[3] = 255;
+        }
+        let hash = mcodec_core::encode_thumbhash_rgba(48, 32, &rgba).unwrap();
+        mcodec_core::decode_thumbhash_to_webp(&hash, 90.0).unwrap()
+    }
+
+    #[test]
+    fn ffi_roundtrip() {
+        let text = b"mcodec ffi roundtrip payload ".repeat(400);
+        let mut dst = vec![0u8; mcodec_core::compress_bound(Codec::Zstd, text.len())];
+        let mut out_len = 0usize;
+        let rc = unsafe {
+            mcodec_compress(
+                text.as_ptr(),
+                text.len(),
+                1,
+                6,
+                std::ptr::null(),
+                0,
+                dst.as_mut_ptr(),
+                dst.len(),
+                &mut out_len,
+            )
+        };
+        assert_eq!(rc, err::OK);
+        dst.truncate(out_len);
+
+        let mut orig_len = 0u64;
+        assert_eq!(unsafe { mcodec_original_len(dst.as_ptr(), dst.len(), &mut orig_len) }, err::OK);
+        assert_eq!(orig_len as usize, text.len());
+
+        let mut back = vec![0u8; orig_len as usize];
+        let mut back_len = 0usize;
+        let rc = unsafe {
+            mcodec_decompress(
+                dst.as_ptr(),
+                dst.len(),
+                std::ptr::null(),
+                0,
+                back.as_mut_ptr(),
+                back.len(),
+                &mut back_len,
+            )
+        };
+        assert_eq!(rc, err::OK);
+        back.truncate(back_len);
+        assert_eq!(back, text);
+    }
+
+    #[test]
+    fn ffi_sniff_and_null_safety() {
+        let jpeg = [0xFFu8, 0xD8, 0xFF, 0xE0, 0, 0, 0, 0];
+        let mut kind = -1;
+        let mut compressible = -1;
+        assert_eq!(
+            unsafe { mcodec_sniff(jpeg.as_ptr(), jpeg.len(), &mut kind, &mut compressible) },
+            err::OK
+        );
+        assert_eq!(kind, 1);
+        assert_eq!(compressible, 0);
+
+        let mut out = 0usize;
+        assert_eq!(
+            unsafe {
+                mcodec_compress(
+                    std::ptr::null(),
+                    8,
+                    1,
+                    6,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut out,
+                )
+            },
+            err::INVALID_ARG
+        );
+    }
+
+    #[test]
+    fn ffi_transcode_image_formats() {
+        let img = sample_webp();
+        let mut out = vec![0u8; 64 * 1024];
+        for fmt in [0, 2, 3] {
+            let mut out_len = 0usize;
+            let rc = unsafe {
+                mcodec_transcode_image(
+                    img.as_ptr(),
+                    img.len(),
+                    fmt,
+                    75.0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut out_len,
+                )
+            };
+            assert_eq!(rc, err::OK, "fmt={fmt} failed with {rc}");
+            assert!(out_len > 12);
+        }
+    }
+
+    #[test]
+    fn ffi_palette_and_thumbhash() {
+        let img = sample_webp();
+        let mut pal = McPalette::default();
+        assert_eq!(unsafe { mcodec_extract_palette(img.as_ptr(), img.len(), &mut pal) }, err::OK);
+        assert_ne!(pal.dominant_argb, 0);
+        assert_eq!(mcodec_color_to_contrast(pal.dominant_argb, 35.0, 1.0), pal.contrast_argb);
+
+        let mut th_buf = [0u8; 64];
+        let mut th_len = 0usize;
+        assert_eq!(
+            unsafe {
+                mcodec_encode_thumbhash(
+                    img.as_ptr(),
+                    img.len(),
+                    th_buf.as_mut_ptr(),
+                    th_buf.len(),
+                    &mut th_len,
+                )
+            },
+            err::OK
+        );
+        assert!((18..=36).contains(&th_len));
+
+        let mut webp_buf = vec![0u8; 4096];
+        let mut webp_len = 0usize;
+        assert_eq!(
+            unsafe {
+                mcodec_decode_thumbhash_to_webp(
+                    th_buf.as_ptr(),
+                    th_len,
+                    80.0,
+                    webp_buf.as_mut_ptr(),
+                    webp_buf.len(),
+                    &mut webp_len,
+                )
+            },
+            err::OK
+        );
+        assert_eq!(&webp_buf[8..12], b"WEBP");
+    }
+}

@@ -1,0 +1,84 @@
+// media-codec-rs Java wrapper Gradle build.
+//
+// Artifact: io.github.pandaymx:media-codec:<version>
+// Embedded native libraries: /native/<arch>/libmcodec_jni.so
+
+plugins {
+    id 'java-library'
+    id 'maven-publish'
+}
+
+group = 'io.github.pandaymx'
+version = project.findProperty('mcodecVersion') ?: '1.0.0'
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_1_8
+    targetCompatibility = JavaVersion.VERSION_1_8
+    withSourcesJar()
+    withJavadocJar()
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}
+
+javadoc {
+    options.encoding = 'UTF-8'
+}
+
+def nativeRes = layout.buildDirectory.dir('native-res')
+tasks.register('prepareNatives', Copy) {
+    from('../dist/desktop/linux-x86_64/libmcodec_jni.so') { into 'native/x86_64' }
+    from('../dist/desktop/linux-aarch64/libmcodec_jni.so') { into 'native/aarch64' }
+    from('../dist/desktop/macos-x86_64/libmcodec_jni.dylib') { into 'native/x86_64' }
+    from('../dist/desktop/macos-aarch64/libmcodec_jni.dylib') { into 'native/aarch64' }
+    from('../dist/desktop/windows-x86_64/mcodec_jni.dll') { into 'native/x86_64' }
+    into nativeRes
+}
+
+tasks.processResources {
+    dependsOn 'prepareNatives'
+    from(nativeRes)
+}
+
+tasks.named('test') {
+    enabled = false
+}
+
+tasks.register('smoke', JavaExec) {
+    group = 'verification'
+    description = 'Run JNI smoke test (Main)'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'Main'
+    jvmArgs "-Djava.library.path=${layout.projectDirectory.dir('../target/release').asFile.absolutePath}"
+}
+
+publishing {
+    publications {
+        mcodec(MavenPublication) {
+            from components.java
+            artifactId = 'media-codec'
+            pom {
+                name = 'media-codec'
+                description = 'Cross-platform Rust + JNI media & data compression engine: Zstd/LZ4/Deflate framing, media sniff, WebP/AVIF/JPEG/quantized-PNG with EXIF auto-orient & strip, GIF/APNG animated WebP, blur, palette & ThumbHash.'
+                url = 'https://github.com/pandaymx/media-codec-rs'
+                licenses {
+                    license {
+                        name = 'MIT + NO CLAUDE License (MITNC-1.0)'
+                        url = 'https://github.com/pandaymx/media-codec-rs/blob/main/LICENSE'
+                    }
+                }
+            }
+        }
+    }
+    repositories {
+        maven {
+            name = 'GitHubPackages'
+            url = uri('https://maven.pkg.github.com/pandaymx/media-codec-rs')
+            credentials {
+                username = System.getenv('GITHUB_ACTOR') ?: project.findProperty('gpr.user') ?: ''
+                password = System.getenv('GITHUB_TOKEN') ?: project.findProperty('gpr.key') ?: ''
+            }
+        }
+    }
+}

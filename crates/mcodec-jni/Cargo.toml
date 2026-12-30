@@ -1,0 +1,17 @@
+[package]
+name = "mcodec-jni"
+description = "JNI bindings for media-codec-rs (JVM / Android 16 KB page-size ready)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+name = "mcodec_jni"
+crate-type = ["cdylib"]
+
+[dependencies]
+mcodec-core = { path = "../mcodec-core" }
+jni = { workspace = true }

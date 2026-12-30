@@ -1,0 +1,16 @@
+/target
+**/target
+Cargo.lock.orig
+*.so
+*.dylib
+*.dll
+*.jks
+dist/
+bench-data/
+java/.gradle/
+java/build/
+android/.gradle/
+android/build/
+android/media-codec/build/
+release-assets/
+android/local.properties

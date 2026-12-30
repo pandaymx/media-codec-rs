@@ -1,0 +1,18 @@
+[package]
+name = "mcodec-cli"
+description = "Command-line interface for media-codec-rs."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "mcodec"
+path = "src/main.rs"
+
+[dependencies]
+mcodec-core = { path = "../mcodec-core" }
+clap = { workspace = true }
+walkdir = { workspace = true }
