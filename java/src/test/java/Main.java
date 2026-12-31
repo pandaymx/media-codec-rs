@@ -120,6 +120,60 @@ public class Main {
         byte[] cropped = MediaCodec.smartCropImage(jpegData, 1.0f, MediaCodec.FMT_WEBP, 80f, false, 48, 0);
         check("smartCrop WebP", MediaCodec.sniff(cropped) == MediaCodec.KIND_WEBP);
 
+        // 9. v1.2.0: perceptualHash, hammingDistance, inspectMetadataJson, trimImage, progressive JPEG
+        BufferedImage scene = new BufferedImage(128, 96, BufferedImage.TYPE_INT_RGB);
+        for (int y = 0; y < 96; y++) {
+            for (int x = 0; x < 128; x++) {
+                double dx = (x - 36.0) / 128.0;
+                double dy = (y - 30.0) / 96.0;
+                int rgb;
+                if (dx * dx + dy * dy < 0.035) {
+                    rgb = 0xF0D250;
+                } else if (y > 60 + (int) (8 * Math.sin(x * 0.09))) {
+                    rgb = 0x284B37;
+                } else {
+                    rgb = (0x20 << 16) | (((90 + y) & 0xFF) << 8) | 0xC8;
+                }
+                scene.setRGB(x, y, rgb);
+            }
+        }
+        ByteArrayOutputStream sceneBos = new ByteArrayOutputStream();
+        ImageIO.write(scene, "png", sceneBos);
+        byte[] scenePng = sceneBos.toByteArray();
+        byte[] sceneJpg = MediaCodec.optimizeJpeg(scenePng, 70f, 0, 0);
+
+        MediaCodec.PerceptualHashResult h1 = MediaCodec.perceptualHash(scenePng);
+        MediaCodec.PerceptualHashResult h2 = MediaCodec.perceptualHash(sceneJpg);
+        check("phash hex length", h1.phashHex().length() == 16 && h1.dhashHex().length() == 16);
+        check("phash self distance 0", MediaCodec.hammingDistance(h1.phash, h1.phash) == 0);
+        check("phash similar <= 6", MediaCodec.hammingDistance(h1.phash, h2.phash) <= 6);
+        check("dhash similar <= 6", MediaCodec.hammingDistance(h1.dhash, h2.dhash) <= 6);
+
+        String metaJson = MediaCodec.inspectMetadataJson(scenePng);
+        check("metadata JSON clean", metaJson.contains("\"has_privacy_risk\":false"));
+
+        boolean hasSof2 = false;
+        for (int i = 0; i + 1 < optJpg.length; i++) {
+            if ((optJpg[i] & 0xFF) == 0xFF && (optJpg[i + 1] & 0xFF) == 0xC2) {
+                hasSof2 = true;
+                break;
+            }
+        }
+        check("progressive JPEG SOF2", hasSof2);
+
+        BufferedImage bordered = new BufferedImage(80, 60, BufferedImage.TYPE_INT_RGB);
+        for (int y = 0; y < 60; y++) {
+            for (int x = 0; x < 80; x++) {
+                boolean inside = x >= 20 && x < 60 && y >= 15 && y < 45;
+                bordered.setRGB(x, y, inside ? 0x2288EE : 0xFFFFFF);
+            }
+        }
+        ByteArrayOutputStream borderBos = new ByteArrayOutputStream();
+        ImageIO.write(bordered, "png", borderBos);
+        byte[] trimmedPng = MediaCodec.trimImage(borderBos.toByteArray(), 4, MediaCodec.FMT_PNG, 80f, true, 0);
+        BufferedImage decodedTrim = ImageIO.read(new java.io.ByteArrayInputStream(trimmedPng));
+        check("trimImage cropped to 40x30", decodedTrim.getWidth() == 40 && decodedTrim.getHeight() == 30);
+
         System.out.println("ALL JAVA SMOKE TESTS PASSED");
     }
 

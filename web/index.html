@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>media-codec-rs — Local WebAssembly Playground</title>
+  <title>media-codec-rs — Local TinyPNG & WebAssembly Playground</title>
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
@@ -12,7 +12,7 @@
       <div class="logo-dot"></div>
       <div>
         <h1>media-codec-rs</h1>
-        <p class="subtitle" data-i18n="subtitle">纯本地 WebAssembly 图像压缩、智能裁切与画质评估实验室</p>
+        <p class="subtitle" data-i18n="subtitle">纯本地 WebAssembly 图像压缩、批量打包 ZIP、隐私体检与智能裁切实验室</p>
       </div>
     </div>
     <div class="topbar-actions">
@@ -26,10 +26,10 @@
   <main class="layout">
     <aside class="panel controls-panel">
       <section class="group">
-        <label class="group-title" data-i18n="sourceLabel">输入图片</label>
+        <label class="group-title" data-i18n="sourceLabel">输入图片（支持多选）</label>
         <div id="dropZone" class="drop-zone">
-          <input id="fileInput" type="file" accept="image/png,image/jpeg,image/webp,image/bmp,image/tiff" hidden>
-          <p data-i18n="dropHint">拖拽或点击选择 PNG / JPEG / WebP / BMP / TIFF</p>
+          <input id="fileInput" type="file" multiple accept="image/png,image/jpeg,image/webp,image/bmp,image/tiff" hidden>
+          <p data-i18n="dropHint">拖拽或点击选择一张或多张 PNG / JPEG / WebP / BMP / TIFF</p>
         </div>
         <div class="sample-row">
           <button class="chip" data-sample="gradient" type="button" data-i18n="sampleGradient">渐变透明卡片</button>
@@ -39,10 +39,11 @@
       </section>
 
       <section class="group">
-        <div class="tabs" role="tablist">
-          <button class="tab active" data-mode="compress" type="button" data-i18n="modeCompress">压缩转码</button>
+        <div class="tabs tabs-4" role="tablist">
+          <button class="tab active" data-mode="compress" type="button" data-i18n="modeCompress">压缩</button>
+          <button class="tab" data-mode="batch" type="button" data-i18n="modeBatch">批量 ZIP</button>
           <button class="tab" data-mode="crop" type="button" data-i18n="modeCrop">智能裁切</button>
-          <button class="tab" data-mode="blur" type="button" data-i18n="modeBlur">隐私打码</button>
+          <button class="tab" data-mode="blur" type="button" data-i18n="modeBlur">打码</button>
         </div>
       </section>
 
@@ -52,7 +53,7 @@
             <span data-i18n="formatLabel">输出格式</span>
             <select id="formatSelect">
               <option value="avif">AVIF (AV1)</option>
-              <option value="jpeg" selected>JPEG</option>
+              <option value="jpeg" selected>JPEG (Progressive)</option>
               <option value="png-quant">PNG (Quantized + Dither)</option>
               <option value="png-lossless">PNG (Lossless Auto-Reduce)</option>
               <option value="webp-lossless">WebP (Lossless)</option>
@@ -88,6 +89,13 @@
             <input id="maxSideInput" type="number" min="0" max="8192" step="16" value="0">
           </label>
 
+          <div id="jpegExtras">
+            <label class="check-inline">
+              <input id="progressiveCheck" type="checkbox" checked>
+              <span data-i18n="jpegProgressive">渐进式 JPEG + 优化霍夫曼表</span>
+            </label>
+          </div>
+
           <div id="pngExtras" class="hidden">
             <label class="field">
               <span><span data-i18n="pngColorsLabel">调色板色数</span> <strong id="pngColorsVal">128</strong></span>
@@ -109,6 +117,11 @@
           <div class="checks">
             <label><input id="autoOrientCheck" type="checkbox" checked> <span data-i18n="autoOrient">EXIF 自动扶正</span></label>
             <label><input id="iccCheck" type="checkbox" checked> <span data-i18n="iccSrgb">ICC 转 sRGB (防 P3 发灰)</span></label>
+            <label><input id="trimCheck" type="checkbox"> <span data-i18n="trimLabel">自动裁切纯色/透明白边 (--trim)</span></label>
+            <label class="field hidden" id="trimFuzzRow">
+              <span><span data-i18n="trimFuzzLabel">白边容差 (fuzz)</span> <strong id="trimFuzzVal">4</strong></span>
+              <input id="trimFuzzInput" type="range" min="0" max="32" value="4">
+            </label>
           </div>
         </section>
       </div>
@@ -150,61 +163,88 @@
     </aside>
 
     <section class="workspace">
-      <div class="panel viewer-panel">
-        <div class="viewer-header">
-          <span id="viewerHint" data-i18n="sliderHint">拖动中间滑块对比原图（左）与输出（右）</span>
-          <span id="dimBadge" class="badge">—</span>
-        </div>
-        <div class="compare-stage checkerboard" id="compareStage">
-          <img id="beforeImg" alt="Original">
-          <div id="afterClip" class="after-clip">
-            <img id="afterImg" alt="Processed">
+      <!-- Batch ZIP View (Local TinyPNG) -->
+      <div id="batchPanel" class="panel batch-panel hidden">
+        <div class="batch-header">
+          <div>
+            <h2 data-i18n="batchTitle">批量压缩队列（多线程本地 Web Workers）</h2>
+            <p id="batchSummary" class="meta-note" data-i18n="batchEmpty">拖入多张图片即可并发压缩、自动检测相似图（pHash），并一键打包 ZIP 下载</p>
           </div>
-          <svg id="cropOverlay" class="crop-overlay hidden" viewBox="0 0 100 100" preserveAspectRatio="none"></svg>
-          <div id="splitHandle" class="split-handle" style="left:50%">
-            <div class="split-knob">⇆</div>
+          <div class="batch-actions">
+            <button id="batchReprocessBtn" class="btn btn-ghost" type="button" disabled data-i18n="batchReprocess">按当前参数重压</button>
+            <button id="batchClearBtn" class="btn btn-ghost" type="button" disabled data-i18n="batchClear">清空</button>
+            <button id="batchZipBtn" class="btn btn-primary" type="button" disabled data-i18n="batchZip">下载全部 (.zip)</button>
           </div>
         </div>
+        <div id="batchList" class="batch-list"></div>
       </div>
 
-      <div class="metrics-grid">
-        <div class="panel metric-card">
-          <span class="metric-label" data-i18n="metricBefore">原始体积</span>
-          <strong id="mBefore">—</strong>
+      <!-- Single Image Comparison View -->
+      <div id="singleView">
+        <div class="panel viewer-panel">
+          <div class="viewer-header">
+            <span id="viewerHint" data-i18n="sliderHint">拖动中间滑块对比原图（左）与输出（右）</span>
+            <span id="dimBadge" class="badge">—</span>
+          </div>
+          <div class="compare-stage checkerboard" id="compareStage">
+            <img id="beforeImg" alt="Original">
+            <div id="afterClip" class="after-clip">
+              <img id="afterImg" alt="Processed">
+            </div>
+            <svg id="cropOverlay" class="crop-overlay hidden" viewBox="0 0 100 100" preserveAspectRatio="none"></svg>
+            <div id="splitHandle" class="split-handle" style="left:50%">
+              <div class="split-knob">⇆</div>
+            </div>
+          </div>
         </div>
-        <div class="panel metric-card">
-          <span class="metric-label" data-i18n="metricAfter">输出体积</span>
-          <strong id="mAfter">—</strong>
-        </div>
-        <div class="panel metric-card">
-          <span class="metric-label" data-i18n="metricSaved">节省比例</span>
-          <strong id="mSaved" class="accent">—</strong>
-        </div>
-        <div class="panel metric-card">
-          <span class="metric-label">SSIMULACRA2</span>
-          <strong id="mSsim">—</strong>
-          <small id="mGrade" class="metric-sub">—</small>
-        </div>
-        <div class="panel metric-card">
-          <span class="metric-label" data-i18n="metricTime">耗时</span>
-          <strong id="mTime">—</strong>
-        </div>
-      </div>
 
-      <div class="inspect-grid">
-        <div class="panel inspect-card">
-          <h2 data-i18n="paletteTitle">主色调 & 渐变洗染 (点击色块复制)</h2>
-          <div id="swatches" class="swatches"></div>
-          <p id="iccNote" class="meta-note"></p>
+        <div class="metrics-grid">
+          <div class="panel metric-card">
+            <span class="metric-label" data-i18n="metricBefore">原始体积</span>
+            <strong id="mBefore">—</strong>
+          </div>
+          <div class="panel metric-card">
+            <span class="metric-label" data-i18n="metricAfter">输出体积</span>
+            <strong id="mAfter">—</strong>
+          </div>
+          <div class="panel metric-card">
+            <span class="metric-label" data-i18n="metricSaved">节省比例</span>
+            <strong id="mSaved" class="accent">—</strong>
+          </div>
+          <div class="panel metric-card">
+            <span class="metric-label">SSIMULACRA2</span>
+            <strong id="mSsim">—</strong>
+            <small id="mGrade" class="metric-sub">—</small>
+          </div>
+          <div class="panel metric-card">
+            <span class="metric-label" data-i18n="metricTime">耗时</span>
+            <strong id="mTime">—</strong>
+          </div>
         </div>
-        <div class="panel inspect-card">
-          <h2 data-i18n="thumbhashTitle">ThumbHash 紧凑占位符</h2>
-          <div class="thumbhash-row">
-            <img id="thumbhashPreview" class="thumbhash-preview checkerboard" alt="ThumbHash preview">
-            <div class="thumbhash-meta">
-              <div class="kv"><span>Size</span><code id="thLen">—</code></div>
-              <div class="kv"><span>Base64</span><code id="thB64">—</code></div>
-              <div class="kv"><span>Hex</span><code id="thHex">—</code></div>
+
+        <div class="inspect-grid">
+          <div class="panel inspect-card">
+            <h2 data-i18n="paletteTitle">主色调 & 渐变洗染 (点击色块复制)</h2>
+            <div id="swatches" class="swatches"></div>
+            <p id="iccNote" class="meta-note"></p>
+          </div>
+          <div class="panel inspect-card">
+            <h2 data-i18n="thumbhashTitle">ThumbHash 紧凑占位符</h2>
+            <div class="thumbhash-row">
+              <img id="thumbhashPreview" class="thumbhash-preview checkerboard" alt="ThumbHash preview">
+              <div class="thumbhash-meta">
+                <div class="kv"><span>Size</span><code id="thLen">—</code></div>
+                <div class="kv"><span>Base64</span><code id="thB64">—</code></div>
+                <div class="kv"><span>Hex</span><code id="thHex">—</code></div>
+              </div>
+            </div>
+          </div>
+          <div class="panel inspect-card inspect-span">
+            <h2 data-i18n="privacyTitle">隐私与元数据体检 + 感知哈希 (EXIF / GPS / ICC / pHash)</h2>
+            <div id="privacyBadges" class="badge-row"></div>
+            <div class="hash-grid">
+              <div class="kv"><span>pHash</span><code id="pHashVal">—</code></div>
+              <div class="kv"><span>dHash</span><code id="dHashVal">—</code></div>
             </div>
           </div>
         </div>

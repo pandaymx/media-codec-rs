@@ -7,9 +7,11 @@ use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use mcodec_core::{
-    compress_auto, compress_bound, compress_stream, decompress, decompress_stream, is_animated_png,
-    is_stream_frame, perceptual_grade, perceptual_score_bytes, smart_crop_image, sniff,
-    train_dictionary, Codec, MediaKind, OutputFormat, TranscodeOptions,
+    compress_auto, compress_bound, compress_stream, decompress, decompress_stream,
+    generate_variants, group_similar_hashes, hamming_distance, hash_image_bytes, is_animated_png,
+    inspect_metadata, is_stream_frame, perceptual_grade, perceptual_score_bytes, smart_crop_image,
+    sniff, train_dictionary, Codec, ImageMetadata, MediaKind, OutputFormat, TranscodeOptions,
+    VariantsOptions,
 };
 use rayon::prelude::*;
 use serde::Serialize;
@@ -168,6 +170,15 @@ enum Command {
         /// Disable automatic RGB ICC profile -> sRGB conversion
         #[arg(long)]
         no_icc_srgb: bool,
+        /// Disable progressive scans (use baseline JPEG with optimized Huffman tables)
+        #[arg(long)]
+        no_progressive: bool,
+        /// Trim uniform or transparent outer borders before resizing/encoding
+        #[arg(long)]
+        trim: bool,
+        /// Per-channel tolerance (0..=64) for --trim
+        #[arg(long, default_value_t = 4)]
+        trim_fuzz: u8,
         /// Write output even if encoded size >= input size
         #[arg(long)]
         force: bool,
@@ -223,6 +234,15 @@ enum Command {
         /// Disable RGB ICC -> sRGB conversion
         #[arg(long)]
         no_icc_srgb: bool,
+        /// Disable progressive JPEG scans
+        #[arg(long)]
+        no_progressive: bool,
+        /// Trim uniform or transparent outer borders before cropping
+        #[arg(long)]
+        trim: bool,
+        /// Per-channel tolerance (0..=64) for --trim
+        #[arg(long, default_value_t = 4)]
+        trim_fuzz: u8,
         /// Worker threads for directory batch mode (0 = auto)
         #[arg(short = 'j', long, default_value_t = 0)]
         jobs: usize,
@@ -238,6 +258,75 @@ enum Command {
         reference: PathBuf,
         candidate: PathBuf,
         /// Emit JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect EXIF, GPS privacy risks, ICC gamut, PNG text chunks & motion markers (file or directory)
+    Meta {
+        input: PathBuf,
+        /// Emit JSON report
+        #[arg(long)]
+        json: bool,
+    },
+    /// Find duplicate or visually similar images in a directory via perceptual hashing (pHash/dHash)
+    Dedup {
+        dir: PathBuf,
+        /// Hashing algorithm: phash (DCT, default) or dhash (gradient)
+        #[arg(long, default_value = "phash")]
+        algo: String,
+        /// Maximum Hamming distance (0..=64) to group as similar
+        #[arg(long, default_value_t = 6)]
+        threshold: u32,
+        /// Worker threads (0 = auto)
+        #[arg(short = 'j', long, default_value_t = 0)]
+        jobs: usize,
+        /// Emit JSON report
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate responsive multi-width x multi-format image variants + <picture> manifest.json
+    Variants {
+        /// Input image file or directory
+        input: PathBuf,
+        /// Output directory (defaults to <stem>-variants/ for single file)
+        output: Option<PathBuf>,
+        /// Comma-separated target widths (never upscales)
+        #[arg(long, default_value = "320,640,1280")]
+        widths: String,
+        /// Comma-separated target formats (avif,webp,jpeg,png)
+        #[arg(long, default_value = "avif,webp,jpeg")]
+        formats: String,
+        /// Lossy quality 0..=100
+        #[arg(long, default_value_t = 80.0)]
+        quality: f32,
+        /// Optional minimum SSIMULACRA2 score for WebP/JPEG/PNG (AVIF uses --quality)
+        #[arg(long)]
+        min_ssim: Option<f32>,
+        /// Optional smart-crop aspect ratio (e.g. 1:1, 16:9, 1.5)
+        #[arg(long)]
+        aspect: Option<String>,
+        /// AVIF encoder speed 1..=10
+        #[arg(long, default_value_t = 6)]
+        avif_speed: u8,
+        /// Maximum palette colors 2..=256 for quantized PNG
+        #[arg(long, default_value_t = 256)]
+        png_colors: u16,
+        /// Floyd-Steinberg dithering strength 0.0..=1.0
+        #[arg(long, default_value_t = 0.75)]
+        png_dither: f32,
+        /// Disable progressive JPEG scans
+        #[arg(long)]
+        no_progressive: bool,
+        /// Trim uniform or transparent outer borders first
+        #[arg(long)]
+        trim: bool,
+        /// Per-channel tolerance (0..=64) for --trim
+        #[arg(long, default_value_t = 4)]
+        trim_fuzz: u8,
+        /// Worker threads for directory mode (0 = auto)
+        #[arg(short = 'j', long, default_value_t = 0)]
+        jobs: usize,
+        /// Emit JSON summary report
         #[arg(long)]
         json: bool,
     },
@@ -499,6 +588,9 @@ fn run(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
             max_fps,
             no_auto_orient,
             no_icc_srgb,
+            no_progressive,
+            trim,
+            trim_fuzz,
             force,
             jobs,
             dry_run,
@@ -517,6 +609,9 @@ fn run(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
                 max_fps,
                 auto_orient: !no_auto_orient,
                 convert_icc_to_srgb: !no_icc_srgb,
+                jpeg_progressive: !no_progressive,
+                trim,
+                trim_fuzz: trim_fuzz.min(64),
                 force,
                 dry_run,
             };
@@ -567,6 +662,9 @@ fn run(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
             png_dither,
             no_auto_orient,
             no_icc_srgb,
+            no_progressive,
+            trim,
+            trim_fuzz,
             jobs,
             dry_run,
             json,
@@ -585,6 +683,9 @@ fn run(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
                 png_dither,
                 auto_orient: !no_auto_orient,
                 convert_icc_to_srgb: !no_icc_srgb,
+                jpeg_progressive: !no_progressive,
+                trim,
+                trim_fuzz: trim_fuzz.min(64),
                 dry_run,
             };
             if input.is_dir() {
@@ -625,6 +726,59 @@ fn run(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 println!("SSIMULACRA2: {:.4} ({grade})", score);
             }
+        }
+        Command::Meta { input, json } => {
+            run_meta(&input, json)?;
+        }
+        Command::Dedup {
+            dir,
+            algo,
+            threshold,
+            jobs,
+            json,
+        } => {
+            run_dedup(&dir, &algo, threshold, jobs, json)?;
+        }
+        Command::Variants {
+            input,
+            output,
+            widths,
+            formats,
+            quality,
+            min_ssim,
+            aspect,
+            avif_speed,
+            png_colors,
+            png_dither,
+            no_progressive,
+            trim,
+            trim_fuzz,
+            jobs,
+            json,
+        } => {
+            let width_list = parse_widths(&widths)?;
+            let format_list = parse_formats(&formats)?;
+            let aspect_ratio = match aspect.as_deref() {
+                Some(s) => Some(parse_aspect_ratio(s)?),
+                None => None,
+            };
+            let vopts = VariantsOptions {
+                widths: width_list,
+                formats: format_list,
+                quality,
+                avif_speed,
+                png_colors,
+                png_dither,
+                jpeg_progressive: !no_progressive,
+                min_ssim,
+                auto_orient: true,
+                convert_icc_to_srgb: true,
+                trim,
+                trim_fuzz: trim_fuzz.min(64),
+                aspect_ratio,
+                base_name: String::new(),
+            };
+            run_variants(&input, output.as_deref(), vopts, jobs, json)?;
         }
         Command::Blur { input, output, quality, div, sigma, mode } => {
             let src = std::fs::read(&input)?;
@@ -786,6 +940,9 @@ struct TranscodeCfg {
     max_fps: Option<f32>,
     auto_orient: bool,
     convert_icc_to_srgb: bool,
+    jpeg_progressive: bool,
+    trim: bool,
+    trim_fuzz: u8,
     force: bool,
     dry_run: bool,
 }
@@ -804,6 +961,9 @@ struct CropCfg {
     png_dither: f32,
     auto_orient: bool,
     convert_icc_to_srgb: bool,
+    jpeg_progressive: bool,
+    trim: bool,
+    trim_fuzz: u8,
     dry_run: bool,
 }
 
@@ -874,6 +1034,9 @@ fn process_single_transcode(input: &Path, output: Option<&Path>, cfg: TranscodeC
                     png_colors: cfg.png_colors,
                     png_dither: cfg.png_dither,
                     min_ssim: cfg.min_ssim,
+                    jpeg_progressive: cfg.jpeg_progressive,
+                    trim: cfg.trim,
+                    trim_fuzz: cfg.trim_fuzz,
                 },
             )?;
             let mut m = if let Some(s) = cfg.min_ssim {
@@ -885,11 +1048,17 @@ fn process_single_transcode(input: &Path, output: Option<&Path>, cfg: TranscodeC
                         format!("PNG <= {}c dither={:.2}", cfg.png_colors, cfg.png_dither)
                     }
                     OutputFormat::Avif => format!("AVIF q{:.0} s{}", cfg.quality, cfg.avif_speed),
-                    OutputFormat::Jpeg => format!("JPEG q{:.0}", cfg.quality),
+                    OutputFormat::Jpeg if cfg.jpeg_progressive => {
+                        format!("JPEG prog q{:.0}", cfg.quality)
+                    }
+                    OutputFormat::Jpeg => format!("JPEG base q{:.0}", cfg.quality),
                     OutputFormat::Webp if cfg.lossless => "WebP lossless".into(),
                     OutputFormat::Webp => format!("WebP q{:.0}", cfg.quality),
                 }
             };
+            if report.trimmed {
+                m.push_str(&format!(" trimmed->{}x{}", report.out_width, report.out_height));
+            }
             if report.icc_converted {
                 m.push_str(" ICC->sRGB");
             }
@@ -969,6 +1138,9 @@ fn process_single_crop(input: &Path, output: Option<&Path>, cfg: CropCfg) -> Bat
                 png_colors: cfg.png_colors,
                 png_dither: cfg.png_dither,
                 min_ssim: cfg.min_ssim,
+                jpeg_progressive: cfg.jpeg_progressive,
+                trim: cfg.trim,
+                trim_fuzz: cfg.trim_fuzz,
             },
         )?;
         let out_path = output
@@ -1214,6 +1386,380 @@ fn summarize_items(items: Vec<BatchItem>, elapsed_ms: f64, dry_run: bool) -> Bat
         dry_run,
         items,
     }
+}
+
+fn parse_widths(spec: &str) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+    let mut out = Vec::new();
+    for part in spec.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let w: u32 = p.parse()?;
+        if w == 0 {
+            return Err("widths must all be > 0".into());
+        }
+        out.push(w);
+    }
+    if out.is_empty() {
+        return Err("widths must contain at least one positive integer".into());
+    }
+    Ok(out)
+}
+
+fn parse_formats(spec: &str) -> Result<Vec<OutputFormat>, Box<dyn std::error::Error>> {
+    let mut out = Vec::new();
+    for part in spec.split(',') {
+        let fmt = match part.trim().to_ascii_lowercase().as_str() {
+            "avif" => OutputFormat::Avif,
+            "webp" => OutputFormat::Webp,
+            "jpeg" | "jpg" => OutputFormat::Jpeg,
+            "png" => OutputFormat::Png,
+            "" => continue,
+            other => return Err(format!("unsupported format '{other}' (use avif,webp,jpeg,png)").into()),
+        };
+        if !out.contains(&fmt) {
+            out.push(fmt);
+        }
+    }
+    if out.is_empty() {
+        return Err("formats must contain at least one format".into());
+    }
+    Ok(out)
+}
+
+#[derive(Serialize)]
+struct MetaAuditEntry {
+    file: String,
+    #[serde(flatten)]
+    meta: ImageMetadata,
+}
+
+fn run_meta(input: &Path, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if input.is_dir() {
+        let files = collect_media_files(input, true);
+        let entries: Vec<MetaAuditEntry> = files
+            .par_iter()
+            .filter_map(|p| {
+                let bytes = std::fs::read(p).ok()?;
+                let meta = inspect_metadata(&bytes).ok()?;
+                Some(MetaAuditEntry {
+                    file: p.display().to_string(),
+                    meta,
+                })
+            })
+            .collect();
+        let with_gps = entries.iter().filter(|e| e.meta.exif.has_gps).count();
+        let with_exif = entries.iter().filter(|e| e.meta.exif.has_exif).count();
+        let with_wide_icc = entries.iter().filter(|e| e.meta.icc.is_wide_gamut).count();
+        let with_risk = entries.iter().filter(|e| e.meta.has_privacy_risk).count();
+        if json {
+            let v = serde_json::json!({
+                "scanned": entries.len(),
+                "with_privacy_risk": with_risk,
+                "with_gps": with_gps,
+                "with_exif": with_exif,
+                "with_wide_gamut_icc": with_wide_icc,
+                "items": entries,
+            });
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        } else {
+            println!(
+                "scanned={} privacy_risk={} gps={} exif={} wide_gamut_icc={}",
+                entries.len(),
+                with_risk,
+                with_gps,
+                with_exif,
+                with_wide_icc
+            );
+            for e in &entries {
+                if e.meta.has_privacy_risk || e.meta.icc.is_wide_gamut {
+                    println!(
+                        "  {} ({}x{} {}) -> risks={:?}{}",
+                        e.file,
+                        e.meta.width,
+                        e.meta.height,
+                        e.meta.kind,
+                        e.meta.privacy_risks,
+                        if e.meta.icc.is_wide_gamut { " [wide-gamut ICC]" } else { "" }
+                    );
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let bytes = std::fs::read(input)?;
+    let meta = inspect_metadata(&bytes)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&meta)?);
+    } else {
+        println!("file:     {}", input.display());
+        println!("format:   {} ({} bytes, {}x{}, alpha={})", meta.kind, meta.bytes, meta.width, meta.height, meta.has_alpha);
+        if meta.is_apng {
+            println!("animated: APNG");
+        }
+        if let Some(mf) = &meta.motion_flavor {
+            println!("motion:   {mf}");
+        }
+        if meta.icc.present {
+            println!(
+                "icc:      {} bytes ({}, {}{})",
+                meta.icc.bytes,
+                meta.icc.color_space.as_deref().unwrap_or("unknown"),
+                meta.icc.description.as_deref().unwrap_or("unnamed"),
+                if meta.icc.is_wide_gamut { ", wide gamut" } else { "" }
+            );
+        } else {
+            println!("icc:      none (assumed sRGB)");
+        }
+        if meta.exif.has_exif {
+            println!(
+                "exif:     orient={:?} make={:?} model={:?} date={:?} software={:?} gps={}",
+                meta.exif.orientation,
+                meta.exif.make,
+                meta.exif.model,
+                meta.exif.datetime,
+                meta.exif.software,
+                meta.exif.has_gps
+            );
+            if let (Some(lat), Some(lon)) = (meta.exif.gps_lat, meta.exif.gps_lon) {
+                println!("gps:      {lat:.6}, {lon:.6}");
+            }
+        } else {
+            println!("exif:     none");
+        }
+        if !meta.png_text_keys.is_empty() {
+            println!("png_text: {:?}", meta.png_text_keys);
+        }
+        if meta.has_privacy_risk {
+            println!("privacy:  RISK — {}", meta.privacy_risks.join("; "));
+        } else {
+            println!("privacy:  CLEAN");
+        }
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct DedupMember {
+    file: String,
+    width: u32,
+    height: u32,
+    bytes: u64,
+    hash_hex: String,
+    distance_to_keeper: u32,
+    suggested_keep: bool,
+}
+
+#[derive(Serialize)]
+struct DedupGroup {
+    members: Vec<DedupMember>,
+}
+
+fn run_dedup(
+    dir: &Path,
+    algo: &str,
+    threshold: u32,
+    jobs: usize,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let use_dhash = match algo.to_ascii_lowercase().as_str() {
+        "phash" => false,
+        "dhash" => true,
+        other => return Err(format!("invalid --algo '{other}' (use phash or dhash)").into()),
+    };
+    let files = collect_media_files(dir, false);
+    let pool = build_pool(jobs)?;
+
+    struct Scanned {
+        path: PathBuf,
+        width: u32,
+        height: u32,
+        bytes: u64,
+        hash: u64,
+    }
+
+    let scanned: Vec<Scanned> = pool.install(|| {
+        files
+            .par_iter()
+            .filter_map(|p| {
+                let bytes = std::fs::read(p).ok()?;
+                let meta = inspect_metadata(&bytes).ok()?;
+                let h = hash_image_bytes(&bytes).ok()?;
+                Some(Scanned {
+                    path: p.clone(),
+                    width: meta.width,
+                    height: meta.height,
+                    bytes: bytes.len() as u64,
+                    hash: if use_dhash { h.dhash } else { h.phash },
+                })
+            })
+            .collect()
+    });
+
+    let hash_vec: Vec<u64> = scanned.iter().map(|s| s.hash).collect();
+    let raw_groups = group_similar_hashes(&hash_vec, threshold);
+    let mut groups = Vec::with_capacity(raw_groups.len());
+
+    for mut idxs in raw_groups {
+        // Suggest keeping highest resolution, then largest file.
+        idxs.sort_by(|&a, &b| {
+            let area_a = (scanned[a].width as u64) * (scanned[a].height as u64);
+            let area_b = (scanned[b].width as u64) * (scanned[b].height as u64);
+            area_b
+                .cmp(&area_a)
+                .then_with(|| scanned[b].bytes.cmp(&scanned[a].bytes))
+        });
+        let keeper_hash = scanned[idxs[0]].hash;
+        let members: Vec<DedupMember> = idxs
+            .iter()
+            .enumerate()
+            .map(|(rank, &i)| {
+                let s = &scanned[i];
+                DedupMember {
+                    file: s.path.display().to_string(),
+                    width: s.width,
+                    height: s.height,
+                    bytes: s.bytes,
+                    hash_hex: format!("{:016x}", s.hash),
+                    distance_to_keeper: hamming_distance(keeper_hash, s.hash),
+                    suggested_keep: rank == 0,
+                }
+            })
+            .collect();
+        groups.push(DedupGroup { members });
+    }
+
+    if json {
+        let v = serde_json::json!({
+            "algo": if use_dhash { "dhash" } else { "phash" },
+            "threshold": threshold,
+            "scanned": scanned.len(),
+            "duplicate_groups": groups.len(),
+            "groups": groups,
+        });
+        println!("{}", serde_json::to_string_pretty(&v)?);
+    } else {
+        println!(
+            "scanned={} algo={} threshold={} duplicate_groups={}",
+            scanned.len(),
+            if use_dhash { "dhash" } else { "phash" },
+            threshold,
+            groups.len()
+        );
+        for (gi, g) in groups.iter().enumerate() {
+            println!("group #{}:", gi + 1);
+            for m in &g.members {
+                println!(
+                    "  [{}] {} ({}x{}, {} B, dist={})",
+                    if m.suggested_keep { "KEEP" } else { "DUP " },
+                    m.file,
+                    m.width,
+                    m.height,
+                    m.bytes,
+                    m.distance_to_keeper
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_variants(
+    input: &Path,
+    output: Option<&Path>,
+    base_opts: VariantsOptions,
+    jobs: usize,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if input.is_dir() {
+        let out_root = output
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| input.with_file_name(format!(
+                "{}-variants",
+                input.file_name().and_then(|s| s.to_str()).unwrap_or("images")
+            )));
+        let files = collect_media_files(input, false);
+        let pool = build_pool(jobs)?;
+        let manifests: Vec<serde_json::Value> = pool.install(|| {
+            files
+                .par_iter()
+                .filter_map(|f| {
+                    let bytes = std::fs::read(f).ok()?;
+                    let stem = f.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
+                    let rel = f.strip_prefix(input).unwrap_or(f);
+                    let target_dir = rel
+                        .parent()
+                        .map(|p| out_root.join(p).join(stem))
+                        .unwrap_or_else(|| out_root.join(stem));
+                    let mut opts = base_opts.clone();
+                    opts.base_name = stem.to_string();
+                    let bundle = generate_variants(&bytes, &opts).ok()?;
+                    std::fs::create_dir_all(&target_dir).ok()?;
+                    for v in &bundle.files {
+                        std::fs::write(target_dir.join(&v.meta.filename), &v.data).ok()?;
+                    }
+                    let m_json = serde_json::to_value(&bundle.manifest).ok()?;
+                    std::fs::write(
+                        target_dir.join("manifest.json"),
+                        serde_json::to_string_pretty(&bundle.manifest).ok()?,
+                    )
+                    .ok()?;
+                    Some(serde_json::json!({
+                        "input": f.display().to_string(),
+                        "output_dir": target_dir.display().to_string(),
+                        "manifest": m_json,
+                    }))
+                })
+                .collect()
+        });
+        std::fs::create_dir_all(&out_root)?;
+        let aggregate = serde_json::json!({
+            "processed": manifests.len(),
+            "items": manifests,
+        });
+        std::fs::write(
+            out_root.join("manifest.json"),
+            serde_json::to_string_pretty(&aggregate)?,
+        )?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&aggregate)?);
+        } else {
+            println!("variants: processed {} image(s) -> {}", manifests.len(), out_root.display());
+        }
+        return Ok(());
+    }
+
+    let bytes = std::fs::read(input)?;
+    let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
+    let out_dir = output
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| input.with_file_name(format!("{stem}-variants")));
+    let mut opts = base_opts;
+    opts.base_name = stem.to_string();
+    let bundle = generate_variants(&bytes, &opts)?;
+    std::fs::create_dir_all(&out_dir)?;
+    for v in &bundle.files {
+        std::fs::write(out_dir.join(&v.meta.filename), &v.data)?;
+    }
+    let manifest_str = serde_json::to_string_pretty(&bundle.manifest)?;
+    std::fs::write(out_dir.join("manifest.json"), &manifest_str)?;
+
+    if json {
+        println!("{manifest_str}");
+    } else {
+        println!(
+            "variants: {} -> {} file(s) + manifest.json in {}",
+            input.display(),
+            bundle.files.len(),
+            out_dir.display()
+        );
+        for v in &bundle.manifest.variants {
+            println!("  {} ({}x{}, {} B)", v.filename, v.width, v.height, v.bytes);
+        }
+    }
+    Ok(())
 }
 
 fn read_opt(path: Option<PathBuf>) -> Result<Option<Vec<u8>>, std::io::Error> {

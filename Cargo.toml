@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 license = "LicenseRef-MITNC-1.0"
 publish = false
@@ -24,6 +24,8 @@ lz4 = "1"
 flate2 = "1"
 brotli = "9"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "avif", "bmp", "tiff"] }
+jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
+kamadak-exif = "0.6"
 png = "0.18"
 color_quant = "1"
 fast_image_resize = "6"

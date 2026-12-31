@@ -18,7 +18,6 @@ use std::collections::HashMap;
 use std::io::Cursor;
 
 use image::codecs::avif::AvifEncoder;
-use image::codecs::jpeg::JpegEncoder;
 use image::metadata::Orientation;
 use image::{
     DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageReader, Limits, Rgb, RgbImage,
@@ -113,6 +112,12 @@ pub struct TranscodeOptions {
     pub png_dither: f32,
     /// Perceptual quality floor (`SSIMULACRA2` `0..=100`); conflicts with `lossless` and `target_kb`.
     pub min_ssim: Option<f32>,
+    /// Encode JPEG using progressive scans + optimized Huffman tables (default: `true`).
+    pub jpeg_progressive: bool,
+    /// Trim uniform or transparent outer borders before resizing/encoding (default: `false`).
+    pub trim: bool,
+    /// Per-channel tolerance (`0..=255`) for border trimming (default: `4`).
+    pub trim_fuzz: u8,
 }
 
 impl Default for TranscodeOptions {
@@ -129,6 +134,9 @@ impl Default for TranscodeOptions {
             png_colors: 256,
             png_dither: 0.75,
             min_ssim: None,
+            jpeg_progressive: true,
+            trim: false,
+            trim_fuzz: 4,
         }
     }
 }
@@ -145,6 +153,7 @@ pub struct TranscodeReport {
     pub bytes_out: usize,
     pub icc_converted: bool,
     pub ssimulacra2: Option<f64>,
+    pub trimmed: bool,
 }
 
 /// Returns `true` if `data` is a supported static image input (`PNG`, `JPEG`, `WebP`, `BMP`, `TIFF`).
@@ -356,9 +365,16 @@ pub fn transcode_image_with_report(
     )?;
     let (orig_width, orig_height) = (img.width(), img.height());
 
+    let (img, trimmed) = if opts.trim {
+        let (t_img, rect) = crate::trim::trim_dynamic_image(&img, opts.trim_fuzz);
+        (t_img, rect.trimmed)
+    } else {
+        (img, false)
+    };
+
     let prepared = if let Some(max_side) = opts.max_side {
-        let (nw, nh) = crate::resize::fit_max_side(orig_width, orig_height, max_side);
-        if (nw, nh) != (orig_width, orig_height) {
+        let (nw, nh) = crate::resize::fit_max_side(img.width(), img.height(), max_side);
+        if (nw, nh) != (img.width(), img.height()) {
             crate::resize::resize_dynamic_image(&img, nw, nh, true)?
         } else {
             img
@@ -368,7 +384,10 @@ pub fn transcode_image_with_report(
     };
     let (out_width, out_height) = (prepared.width(), prepared.height());
 
-    let (bytes, ssimulacra2) = encode_prepared_image(prepared, opts)?;
+    let mut enc_opts = opts;
+    enc_opts.trim = false;
+    enc_opts.max_side = None;
+    let (bytes, ssimulacra2) = encode_prepared_image(prepared, enc_opts)?;
     let report = TranscodeReport {
         orig_width,
         orig_height,
@@ -379,6 +398,7 @@ pub fn transcode_image_with_report(
         bytes_out: bytes.len(),
         icc_converted,
         ssimulacra2,
+        trimmed,
     };
     Ok((bytes, report))
 }
@@ -414,8 +434,8 @@ pub(crate) fn encode_prepared_image(
             None => encode_avif(&img, opts.quality, opts.avif_speed)?,
         },
         OutputFormat::Jpeg => match opts.target_kb {
-            Some(kb) => encode_jpeg_with_target(&img, kb)?,
-            None => encode_jpeg(&img, opts.quality)?,
+            Some(kb) => encode_jpeg_with_target(&img, kb, opts.jpeg_progressive)?,
+            None => encode_jpeg(&img, opts.quality, opts.jpeg_progressive)?,
         },
         OutputFormat::Png => {
             if opts.lossless {
@@ -569,19 +589,30 @@ pub(crate) fn flatten_to_rgb_white(img: &DynamicImage) -> RgbImage {
     out
 }
 
-fn encode_jpeg(img: &DynamicImage, quality: f32) -> Result<Vec<u8>> {
+fn encode_jpeg(img: &DynamicImage, quality: f32, progressive: bool) -> Result<Vec<u8>> {
     let rgb = flatten_to_rgb_white(img);
+    let w = u16::try_from(rgb.width())
+        .map_err(|_| CodecError::InvalidArg("JPEG width exceeds 65535"))?;
+    let h = u16::try_from(rgb.height())
+        .map_err(|_| CodecError::InvalidArg("JPEG height exceeds 65535"))?;
     let q = quality.clamp(1.0, 100.0).round() as u8;
     let mut out = Vec::new();
-    let mut encoder = JpegEncoder::new_with_quality(&mut out, q);
+    let mut encoder = jpeg_encoder::Encoder::new(&mut out, q);
+    encoder.set_progressive(progressive);
+    encoder.set_optimized_huffman_tables(true);
+    encoder.set_sampling_factor(if q >= 94 {
+        jpeg_encoder::SamplingFactor::R_4_4_4
+    } else {
+        jpeg_encoder::SamplingFactor::R_4_2_0
+    });
     encoder
-        .encode(rgb.as_raw(), rgb.width(), rgb.height(), ExtendedColorType::Rgb8)
+        .encode(rgb.as_raw(), w, h, jpeg_encoder::ColorType::Rgb)
         .map_err(|e| CodecError::Backend(format!("JPEG 编码失败: {e}")))?;
     Ok(out)
 }
 
-fn encode_jpeg_with_target(img: &DynamicImage, target_kb: u32) -> Result<Vec<u8>> {
-    binary_search_quality(5, 95, target_kb, |q| encode_jpeg(img, q as f32))
+fn encode_jpeg_with_target(img: &DynamicImage, target_kb: u32, progressive: bool) -> Result<Vec<u8>> {
+    binary_search_quality(5, 95, target_kb, |q| encode_jpeg(img, q as f32, progressive))
 }
 
 fn encode_with_min_ssim(
@@ -603,7 +634,7 @@ fn encode_with_min_ssim(
     let encode_param = |p: i32| -> Result<Vec<u8>> {
         match opts.format {
             OutputFormat::Webp => encode_webp(img, p as f32, false),
-            OutputFormat::Jpeg => encode_jpeg(img, p as f32),
+            OutputFormat::Jpeg => encode_jpeg(img, p as f32, opts.jpeg_progressive),
             OutputFormat::Png => encode_png_indexed(img, opts.quality, p as u16, opts.png_dither),
             OutputFormat::Avif => unreachable!(),
         }
@@ -1530,5 +1561,66 @@ pub(crate) mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, CodecError::InvalidArg(_)));
+    }
+
+    #[test]
+    fn progressive_and_baseline_jpeg_markers() {
+        let png = mock_photo_png(96, 64);
+        let prog = transcode_image(
+            &png,
+            TranscodeOptions {
+                format: OutputFormat::Jpeg,
+                quality: 80.0,
+                jpeg_progressive: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let base = transcode_image(
+            &png,
+            TranscodeOptions {
+                format: OutputFormat::Jpeg,
+                quality: 80.0,
+                jpeg_progressive: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(prog.windows(2).any(|w| w == [0xFF, 0xC2]), "expected SOF2 marker");
+        assert!(base.windows(2).any(|w| w == [0xFF, 0xC0]), "expected SOF0 marker");
+        let dp = image::load_from_memory(&prog).unwrap();
+        let db = image::load_from_memory(&base).unwrap();
+        assert_eq!((dp.width(), dp.height()), (96, 64));
+        assert_eq!((db.width(), db.height()), (96, 64));
+    }
+
+    #[test]
+    fn trim_option_crops_white_border_and_reports() {
+        let img = DynamicImage::ImageRgb8(RgbImage::from_fn(80, 60, |x, y| {
+            if (15..65).contains(&x) && (10..50).contains(&y) {
+                Rgb([(x * 3) as u8, (y * 4) as u8, 120])
+            } else {
+                Rgb([255, 255, 255])
+            }
+        }));
+        let mut buf = Cursor::new(Vec::new());
+        img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+        let raw = buf.into_inner();
+
+        let (out, report) = transcode_image_with_report(
+            &raw,
+            TranscodeOptions {
+                format: OutputFormat::Png,
+                lossless: true,
+                trim: true,
+                trim_fuzz: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(report.trimmed);
+        assert_eq!((report.out_width, report.out_height), (50, 40));
+        let decoded = image::load_from_memory(&out).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (50, 40));
     }
 }

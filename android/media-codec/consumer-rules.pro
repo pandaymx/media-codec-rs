@@ -9,6 +9,9 @@
 -keep class io.github.pandaymx.mediacodec.MediaCodec$FocalPointResult {
     *;
 }
+-keep class io.github.pandaymx.mediacodec.MediaCodec$PerceptualHashResult {
+    *;
+}
 -keep class io.github.pandaymx.mediacodec.MediaCodecNative {
     *;
 }

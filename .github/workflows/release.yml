@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version without leading v (e.g. 1.1.0)'
+        description: 'Release version without leading v (e.g. 1.2.0)'
         required: false
-        default: '1.1.0'
+        default: '1.2.0'
 
 permissions:
   contents: write
@@ -68,7 +68,7 @@ jobs:
             TAG="${GITHUB_REF#refs/tags/}"
             VER="${TAG#v}"
           else
-            VER="${{ inputs.version || '1.1.0' }}"
+            VER="${{ inputs.version || '1.2.0' }}"
             TAG="v${VER}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
@@ -184,12 +184,13 @@ jobs:
               --title "media-codec-rs ${TAG}" \
               --notes "Multi-platform release of **media-codec-rs ${TAG}** (MIT + NO CLAUDE License / MITNC-1.0).
 
-          ### Highlights in v1.1.0
-          - **Image Quality & Color**: ICC → sRGB (\`moxcms\`), \`SSIMULACRA2\` perceptual scoring & auto-quality (\`--min-ssim\`), decompression bomb limits, BMP/TIFF inputs.
-          - **PNG & Resize**: Auto-reduced lossless PNG (1/2/4/8-bit indexed + Grayscale/RGB/RGBA + multi-filter), Floyd-Steinberg dithering for quantized PNG, SIMD resizing (\`fast_image_resize\`).
-          - **Data & Streaming**: Pure-Rust \`Brotli\` codec (\`codec=4\`), chunked \`MCS1\` streaming format (\`--stream\`).
-          - **Smart Crop & Anim**: \`mcodec crop\` focal-point export across CLI/C ABI/JNI, GIF/APNG duplicate frame merging & \`--max-fps\`.
-          - **Batch CLI & WASM**: Multithreaded directory batching (\`-j / --jobs\`, \`--dry-run\`, \`--json\`), pure-Rust \`mcodec-wasm\` & live GitHub Pages Playground.
+          ### Highlights in v1.2.0
+          - **Progressive Optimized JPEG**: Switched JPEG encoding to pure-Rust \`jpeg-encoder\` with progressive scans, optimized Huffman tables, and adaptive 4:2:0/4:4:4 chroma subsampling (baseline opt-out via \`--no-progressive\`).
+          - **Auto-Trim Border (\`--trim\`)**: Automatically trims uniform or transparent borders around icons, screenshots, and product shots with configurable \`--trim-fuzz\`.
+          - **Privacy & Metadata Auditor (\`mcodec meta\`)**: Pure-Rust EXIF/GPS/Camera/Author/PNG-text/ICC wide-gamut auditing across CLI, C ABI, JNI, and Web Playground.
+          - **Perceptual Hashing & Dedup (\`mcodec dedup\`)**: Pure-Rust 64-bit \`dHash\`/\`pHash\` + Union-Find near-duplicate clustering with Hamming distance thresholds.
+          - **Responsive Multi-Variant Generator (\`mcodec variants\`)**: Single-decode multi-width × multi-format export with JSON manifest (\`<picture>\`, \`srcset\`, \`ThumbHash\`, palette, focal point, \`pHash\`).
+          - **Local TinyPNG Playground**: Multi-file parallel Web Worker batching, near-duplicate badges, privacy audit card, and zero-dependency PKZIP archive download.
 
           ### Artifacts
           - **Fat Multi-Platform JVM JAR** (\`linux-x86_64\`, \`linux-aarch64\`, \`macos-aarch64\`, \`windows-x86_64\`): \`io.github.pandaymx:media-codec:${VER}\`

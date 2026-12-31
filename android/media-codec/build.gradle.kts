@@ -12,7 +12,7 @@ val libGroupId = findProperty("POM_GROUP_ID")?.toString() ?: "io.github.pandaymx
 val libArtifactId = findProperty("POM_ARTIFACT_ID")?.toString() ?: "media-codec-android"
 val libVersion: String = System.getenv("LIB_VERSION")?.takeIf { it.isNotBlank() }
     ?: findProperty("VERSION_NAME")?.toString()
-    ?: "1.1.0"
+    ?: "1.2.0"
 
 group = libGroupId
 version = libVersion

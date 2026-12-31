@@ -1,6 +1,6 @@
 [package]
 name = "mcodec-core"
-description = "Cross-platform Rust media & data compression core: unified Zstd/LZ4/Deflate/Brotli framing & chunked streaming, media sniffing, dictionary compression, SIMD resize, ICC-to-sRGB, WebP/AVIF/JPEG/dithered-PNG with SSIMULACRA2 auto-quality, GIF/APNG animated WebP, Motion Photo, blur, palette, smart crop & ThumbHash."
+description = "Cross-platform Rust media & data compression core: Zstd/LZ4/Deflate/Brotli framing & streaming, progressive optimized JPEG, auto-trim, pHash/dHash dedup, EXIF/GPS/ICC privacy audit, responsive variants, WebP/AVIF/PNG, GIF/APNG animated WebP, Motion Photo, blur, palette, smart crop & ThumbHash."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -20,10 +20,14 @@ lz4 = { workspace = true, optional = true }
 flate2 = { workspace = true }
 brotli = { workspace = true }
 image = { workspace = true }
+jpeg-encoder = { workspace = true }
+kamadak-exif = { workspace = true }
 png = { workspace = true }
 color_quant = { workspace = true }
 fast_image_resize = { workspace = true }
 moxcms = { workspace = true }
 ssimulacra2 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 webp = { workspace = true, optional = true }
 libwebp-sys = { workspace = true, optional = true }

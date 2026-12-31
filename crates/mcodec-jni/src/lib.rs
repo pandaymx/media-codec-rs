@@ -1,8 +1,8 @@
 //! JNI bindings for `io.github.pandaymx.mediacodec.MediaCodec`.
 
 use jni::{
-    objects::{JByteArray, JClass, JFloatArray, JIntArray, JString},
-    sys::{jboolean, jbyte, jdouble, jfloat, jint, JNI_TRUE},
+    objects::{JByteArray, JClass, JFloatArray, JIntArray, JLongArray, JString},
+    sys::{jboolean, jbyte, jdouble, jfloat, jint, jlong, JNI_TRUE},
     JNIEnv,
 };
 
@@ -305,6 +305,7 @@ pub unsafe extern "system" fn Java_io_github_pandaymx_mediacodec_MediaCodec_tran
         png_colors: if png_colors <= 0 { 256 } else { png_colors.clamp(2, 256) as u16 },
         png_dither,
         min_ssim: if min_ssim > 0.0 { Some(min_ssim) } else { None },
+        ..TranscodeOptions::default()
     };
     match mcodec_core::transcode_image(&src, opts) {
         Ok(out) => to_java_bytes(&mut env, &out),
@@ -616,6 +617,122 @@ pub unsafe extern "system" fn Java_io_github_pandaymx_mediacodec_MediaCodec_deco
     }
     match mcodec_core::decode_thumbhash_to_webp(&hash, quality) {
         Ok(webp) => to_java_bytes(&mut env, &webp),
+        Err(e) => {
+            io_err(&mut env, e.to_string());
+            null_array()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_io_github_pandaymx_mediacodec_MediaCodec_perceptualHashRaw<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    src: JByteArray<'local>,
+) -> JLongArray<'local> {
+    let null_long = || unsafe { JLongArray::from_raw(std::ptr::null_mut()) };
+    let Some(src) = to_bytes(&mut env, &src, "src") else {
+        return null_long();
+    };
+    match mcodec_core::hash_image_bytes(&src) {
+        Ok(h) => {
+            let vals: [jlong; 2] = [h.dhash as jlong, h.phash as jlong];
+            let created = (|| -> jni::errors::Result<JLongArray> {
+                let arr = env.new_long_array(2)?;
+                env.set_long_array_region(&arr, 0, &vals)?;
+                Ok(arr)
+            })();
+            match created {
+                Ok(arr) => arr,
+                Err(e) => {
+                    io_err(&mut env, format!("failed to allocate long[]: {e}"));
+                    null_long()
+                }
+            }
+        }
+        Err(e) => {
+            io_err(&mut env, e.to_string());
+            null_long()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_io_github_pandaymx_mediacodec_MediaCodec_hammingDistance<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    a: jlong,
+    b: jlong,
+) -> jint {
+    mcodec_core::hamming_distance(a as u64, b as u64) as jint
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_io_github_pandaymx_mediacodec_MediaCodec_inspectMetadataJson<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    src: JByteArray<'local>,
+) -> JString<'local> {
+    let null_str = || unsafe { JString::from_raw(std::ptr::null_mut()) };
+    let Some(src) = to_bytes(&mut env, &src, "src") else {
+        return null_str();
+    };
+    match mcodec_core::inspect_metadata_json(&src) {
+        Ok(json) => match env.new_string(json) {
+            Ok(s) => s,
+            Err(e) => {
+                io_err(&mut env, format!("failed to allocate metadata JSON string: {e}"));
+                null_str()
+            }
+        },
+        Err(e) => {
+            io_err(&mut env, e.to_string());
+            null_str()
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_io_github_pandaymx_mediacodec_MediaCodec_trimImage<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    src: JByteArray<'local>,
+    fuzz: jint,
+    format: jint,
+    quality: jfloat,
+    lossless: jboolean,
+    max_side: jint,
+) -> JByteArray<'local> {
+    let Some(src) = to_bytes(&mut env, &src, "src") else {
+        return null_array();
+    };
+    let fmt = match u8::try_from(format).ok().and_then(|id| OutputFormat::from_id(id).ok()) {
+        Some(f) => f,
+        None => {
+            arg_err(&mut env, &format!("invalid output format id: {format} (expected 0..3)"));
+            return null_array();
+        }
+    };
+    if max_side < 0 {
+        arg_err(&mut env, "maxSide must be >= 0");
+        return null_array();
+    }
+    let opts = TranscodeOptions {
+        format: fmt,
+        quality,
+        lossless: lossless == JNI_TRUE,
+        max_side: if max_side == 0 { None } else { Some(max_side as u32) },
+        ..TranscodeOptions::default()
+    };
+    match mcodec_core::trim_image(&src, fuzz.clamp(0, 255) as u8, opts) {
+        Ok((bytes, _)) => to_java_bytes(&mut env, &bytes),
         Err(e) => {
             io_err(&mut env, e.to_string());
             null_array()

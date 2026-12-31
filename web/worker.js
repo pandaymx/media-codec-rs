@@ -1,7 +1,9 @@
 import init, {
   blur_image_png,
   decode_thumbhash_png,
+  hamming_distance_hex,
   inspect_image,
+  perceptual_hash,
   perceptual_score,
   score_grade,
   smart_crop_image,
@@ -45,6 +47,18 @@ self.onmessage = async (ev) => {
       return;
     }
 
+    if (type === 'hash') {
+      const res = JSON.parse(perceptual_hash(payload.bytes));
+      self.postMessage({ id, ok: true, result: res });
+      return;
+    }
+
+    if (type === 'distance') {
+      const dist = hamming_distance_hex(payload.a, payload.b);
+      self.postMessage({ id, ok: true, result: { dist } });
+      return;
+    }
+
     if (type === 'process') {
       const t0 = performance.now();
       let outBytes;
@@ -52,6 +66,18 @@ self.onmessage = async (ev) => {
       let ext = 'png';
       let ssim = null;
       let grade = null;
+      let phashHex = null;
+      let dhashHex = null;
+
+      if (payload.computeHash) {
+        try {
+          const h = JSON.parse(perceptual_hash(payload.bytes));
+          phashHex = h.phash_hex;
+          dhashHex = h.dhash_hex;
+        } catch {
+          phashHex = null;
+        }
+      }
 
       if (payload.mode === 'blur') {
         outBytes = blur_image_png(payload.bytes, payload.blurMode, payload.blurDiv);
@@ -95,8 +121,11 @@ self.onmessage = async (ev) => {
             payload.avifSpeed,
             payload.autoOrient,
             payload.convertIcc,
+            payload.jpegProgressive ?? true,
+            payload.trim ?? false,
+            payload.trimFuzz ?? 4,
           );
-          if (format !== 'avif' && payload.maxSide === 0) {
+          if (!payload.skipSsim && format !== 'avif' && payload.maxSide === 0 && !payload.trim) {
             try {
               ssim = perceptual_score(payload.bytes, outBytes);
               grade = score_grade(ssim);
@@ -113,7 +142,16 @@ self.onmessage = async (ev) => {
         {
           id,
           ok: true,
-          result: { buffer: copy.buffer, mime, ext, elapsedMs, ssim, grade },
+          result: {
+            buffer: copy.buffer,
+            mime,
+            ext,
+            elapsedMs,
+            ssim,
+            grade,
+            phashHex,
+            dhashHex,
+          },
         },
         [copy.buffer],
       );

@@ -1,12 +1,13 @@
-//! Pure-Rust WebAssembly bindings for `media-codec-rs`.
+//! Pure-Rust WebAssembly bindings for `media-codec-rs` (v1.2.0).
 
 use std::io::Cursor;
 
 use mcodec_core::{
     blur_image_with_format, calculate_smart_crop_rect, compress, decode_thumbhash_to_png,
     decompress, encode_thumbhash, extract_focal_point_rgba, extract_palette_rgba,
-    perceptual_grade, perceptual_score_bytes, smart_crop_image as core_smart_crop, sniff,
-    transcode_image as core_transcode, BlurMode, BlurOptions, Codec, OutputFormat,
+    hamming_distance, hash_image, inspect_metadata as core_inspect_metadata, inspect_metadata_json, perceptual_grade,
+    perceptual_score_bytes, smart_crop_image as core_smart_crop, sniff,
+    transcode_image as core_transcode, BlurMode, BlurOptions, Codec, ImageMetadata, OutputFormat,
     TranscodeOptions,
 };
 use serde::Serialize;
@@ -57,6 +58,9 @@ pub fn transcode_image(
     avif_speed: u8,
     auto_orient: bool,
     convert_icc: bool,
+    jpeg_progressive: bool,
+    trim: bool,
+    trim_fuzz: u8,
 ) -> Result<Vec<u8>, JsValue> {
     let fmt = parse_format(format)?;
     let opts = TranscodeOptions {
@@ -71,6 +75,9 @@ pub fn transcode_image(
         png_colors: if png_colors == 0 { 256 } else { png_colors },
         png_dither,
         min_ssim: (min_ssim > 0.0).then_some(min_ssim),
+        jpeg_progressive,
+        trim,
+        trim_fuzz,
     };
     core_transcode(data, opts).map_err(js_err)
 }
@@ -123,6 +130,34 @@ pub fn blur_image_png(data: &[u8], mode: u8, sigma_div: f32) -> Result<Vec<u8>, 
     .map_err(js_err)
 }
 
+#[wasm_bindgen]
+pub fn inspect_metadata(data: &[u8]) -> Result<String, JsValue> {
+    inspect_metadata_json(data).map_err(js_err)
+}
+
+#[derive(Serialize)]
+struct HashJson {
+    dhash_hex: String,
+    phash_hex: String,
+}
+
+#[wasm_bindgen]
+pub fn perceptual_hash(data: &[u8]) -> Result<String, JsValue> {
+    let h = mcodec_core::hash_image_bytes(data).map_err(js_err)?;
+    serde_json::to_string(&HashJson {
+        dhash_hex: h.dhash_hex(),
+        phash_hex: h.phash_hex(),
+    })
+    .map_err(js_err)
+}
+
+#[wasm_bindgen]
+pub fn hamming_distance_hex(a_hex: &str, b_hex: &str) -> Result<u32, JsValue> {
+    let a = u64::from_str_radix(a_hex.trim(), 16).map_err(js_err)?;
+    let b = u64::from_str_radix(b_hex.trim(), 16).map_err(js_err)?;
+    Ok(hamming_distance(a, b))
+}
+
 #[derive(Serialize)]
 struct PaletteJson {
     dominant: String,
@@ -163,11 +198,15 @@ struct InspectJson {
     thumbhash_hex: String,
     thumbhash_base64: String,
     thumbhash_len: usize,
+    dhash_hex: String,
+    phash_hex: String,
+    metadata: ImageMetadata,
 }
 
 #[wasm_bindgen]
 pub fn inspect_image(data: &[u8], aspect_ratio: f32) -> Result<String, JsValue> {
     let kind = sniff(data);
+    let metadata = core_inspect_metadata(data).map_err(js_err)?;
     let mut reader = image::ImageReader::new(Cursor::new(data))
         .with_guessed_format()
         .map_err(js_err)?;
@@ -182,12 +221,9 @@ pub fn inspect_image(data: &[u8], aspect_ratio: f32) -> Result<String, JsValue> 
     if (dw as u64).saturating_mul(dh as u64) > 64_000_000 {
         return Err(js_err("image exceeds 64 MP safety limit"));
     }
-    let has_icc = image::ImageDecoder::icc_profile(&mut decoder)
-        .ok()
-        .flatten()
-        .is_some_and(|b| !b.is_empty());
-    let orientation =
-        image::ImageDecoder::orientation(&mut decoder).unwrap_or(image::metadata::Orientation::NoTransforms);
+    let has_icc = metadata.icc.present;
+    let orientation = image::ImageDecoder::orientation(&mut decoder)
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut img = image::DynamicImage::from_decoder(decoder).map_err(js_err)?;
     img.apply_orientation(orientation);
 
@@ -195,6 +231,7 @@ pub fn inspect_image(data: &[u8], aspect_ratio: f32) -> Result<String, JsValue> 
     let (w, h) = rgba.dimensions();
     let pal = extract_palette_rgba(w, h, rgba.as_raw()).map_err(js_err)?;
     let focal = extract_focal_point_rgba(w, h, rgba.as_raw()).map_err(js_err)?;
+    let ph = hash_image(&img);
     let ratio = if aspect_ratio.is_finite() && aspect_ratio > 0.0 {
         aspect_ratio
     } else {
@@ -233,6 +270,9 @@ pub fn inspect_image(data: &[u8], aspect_ratio: f32) -> Result<String, JsValue> 
         thumbhash_hex: to_hex(&hash),
         thumbhash_base64: to_base64(&hash),
         thumbhash_len: hash.len(),
+        dhash_hex: ph.dhash_hex(),
+        phash_hex: ph.phash_hex(),
+        metadata,
     };
     serde_json::to_string(&out).map_err(js_err)
 }

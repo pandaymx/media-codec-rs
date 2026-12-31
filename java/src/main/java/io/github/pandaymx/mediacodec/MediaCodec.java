@@ -121,6 +121,20 @@ public final class MediaCodec {
 
     public static native double perceptualScore(byte[] reference, byte[] candidate) throws IOException;
 
+    public static native long[] perceptualHashRaw(byte[] src) throws IOException;
+
+    public static native int hammingDistance(long a, long b);
+
+    public static native String inspectMetadataJson(byte[] src) throws IOException;
+
+    public static native byte[] trimImage(
+            byte[] src,
+            int fuzz,
+            int format,
+            float quality,
+            boolean lossless,
+            int maxSide) throws IOException;
+
     public static native byte[] blurToWebp(
             byte[] src, int mode, float quality, float sigmaDiv, float sigma) throws IOException;
 
@@ -192,6 +206,34 @@ public final class MediaCodec {
     public static FocalPointResult extractFocalPoint(byte[] src) throws IOException {
         float[] raw = extractFocalPointRaw(src);
         return new FocalPointResult(raw[0], raw[1], raw[2] >= 0.5f, raw[3]);
+    }
+
+    public static PerceptualHashResult perceptualHash(byte[] src) throws IOException {
+        long[] raw = perceptualHashRaw(src);
+        return new PerceptualHashResult(raw[0], raw[1]);
+    }
+
+    public static final class PerceptualHashResult {
+        public final long dhash;
+        public final long phash;
+
+        public PerceptualHashResult(long dhash, long phash) {
+            this.dhash = dhash;
+            this.phash = phash;
+        }
+
+        public String dhashHex() {
+            return String.format("%016x", dhash);
+        }
+
+        public String phashHex() {
+            return String.format("%016x", phash);
+        }
+
+        @Override
+        public String toString() {
+            return String.format("PerceptualHashResult{dhash=%016x, phash=%016x}", dhash, phash);
+        }
     }
 
     public static final class FocalPointResult {

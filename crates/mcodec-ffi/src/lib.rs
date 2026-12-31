@@ -291,6 +291,7 @@ pub unsafe extern "C" fn mcodec_transcode_image_ex(
             png_colors: if png_colors == 0 { 256 } else { png_colors },
             png_dither,
             min_ssim: if min_ssim > 0.0 { Some(min_ssim) } else { None },
+            ..TranscodeOptions::default()
         };
         match mcodec_core::transcode_image(src_slice, opts) {
             Ok(out) => write_output(&out, dst, dst_cap, out_len),
@@ -590,6 +591,139 @@ pub unsafe extern "C" fn mcodec_decode_thumbhash_to_webp(
         let hash_slice = std::slice::from_raw_parts(hash, hash_len);
         match mcodec_core::decode_thumbhash_to_webp(hash_slice, quality) {
             Ok(webp) => write_output(&webp, dst, dst_cap, out_len),
+            Err(e) => error_code(&e),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct McPerceptualHash {
+    pub dhash: u64,
+    pub phash: u64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct McTrimRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub trimmed: i32,
+}
+
+/// Compute 64-bit `dHash` and `pHash` for an encoded image.
+///
+/// # Safety
+/// `src` and `out_hash` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mcodec_perceptual_hash(
+    src: *const u8,
+    src_len: usize,
+    out_hash: *mut McPerceptualHash,
+) -> c_int {
+    unsafe {
+        if src.is_null() || out_hash.is_null() || src_len == 0 {
+            return err::INVALID_ARG;
+        }
+        let src_slice = std::slice::from_raw_parts(src, src_len);
+        match mcodec_core::hash_image_bytes(src_slice) {
+            Ok(h) => {
+                *out_hash = McPerceptualHash {
+                    dhash: h.dhash,
+                    phash: h.phash,
+                };
+                err::OK
+            }
+            Err(e) => error_code(&e),
+        }
+    }
+}
+
+/// Compute Hamming distance between two 64-bit perceptual hashes.
+#[unsafe(no_mangle)]
+pub extern "C" fn mcodec_hamming_distance(a: u64, b: u64) -> u32 {
+    mcodec_core::hamming_distance(a, b)
+}
+
+/// Inspect image metadata, ICC, EXIF/GPS, and privacy risks, writing UTF-8 JSON to `dst`.
+///
+/// # Safety
+/// `src`, `dst`, and `out_len` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mcodec_inspect_metadata_json(
+    src: *const u8,
+    src_len: usize,
+    dst: *mut u8,
+    dst_cap: usize,
+    out_len: *mut usize,
+) -> c_int {
+    unsafe {
+        if src.is_null() || dst.is_null() || out_len.is_null() || src_len == 0 {
+            return err::INVALID_ARG;
+        }
+        let src_slice = std::slice::from_raw_parts(src, src_len);
+        match mcodec_core::inspect_metadata_json(src_slice) {
+            Ok(json) => write_output(json.as_bytes(), dst, dst_cap, out_len),
+            Err(e) => error_code(&e),
+        }
+    }
+}
+
+/// Trim uniform or transparent outer borders within `fuzz` and encode into `format`.
+///
+/// # Safety
+/// `src`, `dst`, and `out_len` must be valid pointers (`out_rect` may be null).
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mcodec_trim_image(
+    src: *const u8,
+    src_len: usize,
+    fuzz: u8,
+    format: c_int,
+    quality: f32,
+    lossless: c_int,
+    max_side: u32,
+    out_rect: *mut McTrimRect,
+    dst: *mut u8,
+    dst_cap: usize,
+    out_len: *mut usize,
+) -> c_int {
+    unsafe {
+        if src.is_null() || dst.is_null() || out_len.is_null() || src_len == 0 {
+            return err::INVALID_ARG;
+        }
+        let fmt_id = match u8::try_from(format) {
+            Ok(id) => id,
+            Err(_) => return err::INVALID_CODEC,
+        };
+        let fmt = match OutputFormat::from_id(fmt_id) {
+            Ok(f) => f,
+            Err(e) => return error_code(&e),
+        };
+        let src_slice = std::slice::from_raw_parts(src, src_len);
+        let opts = TranscodeOptions {
+            format: fmt,
+            quality,
+            lossless: lossless != 0,
+            max_side: if max_side == 0 { None } else { Some(max_side) },
+            ..TranscodeOptions::default()
+        };
+        match mcodec_core::trim_image(src_slice, fuzz, opts) {
+            Ok((bytes, rect)) => {
+                let rc = write_output(&bytes, dst, dst_cap, out_len);
+                if rc == err::OK && !out_rect.is_null() {
+                    *out_rect = McTrimRect {
+                        x: rect.x,
+                        y: rect.y,
+                        width: rect.width,
+                        height: rect.height,
+                        trimmed: if rect.trimmed { 1 } else { 0 },
+                    };
+                }
+                rc
+            }
             Err(e) => error_code(&e),
         }
     }
@@ -908,5 +1042,55 @@ mod tests {
         );
         assert_eq!(rect.width, rect.height);
         assert!(crop_len > 12);
+    }
+
+    #[test]
+    fn ffi_v120_phash_meta_and_trim() {
+        let img = sample_webp();
+        let mut ph = McPerceptualHash::default();
+        assert_eq!(unsafe { mcodec_perceptual_hash(img.as_ptr(), img.len(), &mut ph) }, err::OK);
+        assert_eq!(mcodec_hamming_distance(ph.phash, ph.phash), 0);
+        assert_eq!(mcodec_hamming_distance(0b1010, 0b0101), 4);
+
+        let mut json_buf = vec![0u8; 8192];
+        let mut json_len = 0usize;
+        assert_eq!(
+            unsafe {
+                mcodec_inspect_metadata_json(
+                    img.as_ptr(),
+                    img.len(),
+                    json_buf.as_mut_ptr(),
+                    json_buf.len(),
+                    &mut json_len,
+                )
+            },
+            err::OK
+        );
+        let json_str = std::str::from_utf8(&json_buf[..json_len]).unwrap();
+        assert!(json_str.contains("\"has_privacy_risk\":false"));
+
+        let mut out = vec![0u8; 64 * 1024];
+        let mut out_len = 0usize;
+        let mut rect = McTrimRect::default();
+        assert_eq!(
+            unsafe {
+                mcodec_trim_image(
+                    img.as_ptr(),
+                    img.len(),
+                    4,
+                    2, // JPEG
+                    80.0,
+                    0,
+                    0,
+                    &mut rect,
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut out_len,
+                )
+            },
+            err::OK
+        );
+        assert!(out_len > 12);
+        assert_eq!(rect.width, 32);
     }
 }

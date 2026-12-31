@@ -179,6 +179,36 @@ int32_t mcodec_encode_thumbhash(const uint8_t *src, size_t src_len,
 int32_t mcodec_decode_thumbhash_to_webp(const uint8_t *hash, size_t hash_len, float quality,
                                         uint8_t *dst, size_t dst_cap, size_t *out_len);
 
+/*
+ * v1.2.0 APIs: perceptual hash, metadata privacy auditor JSON, and auto-trim.
+ */
+typedef struct mcodec_phash {
+    uint64_t dhash;
+    uint64_t phash;
+} mcodec_phash_t;
+
+typedef struct mcodec_trim_rect {
+    uint32_t x;
+    uint32_t y;
+    uint32_t width;
+    uint32_t height;
+    int32_t  trimmed;
+} mcodec_trim_rect_t;
+
+int32_t mcodec_perceptual_hash(const uint8_t *src, size_t src_len, mcodec_phash_t *out_hash);
+
+uint32_t mcodec_hamming_distance(uint64_t a, uint64_t b);
+
+int32_t mcodec_inspect_metadata_json(const uint8_t *src, size_t src_len,
+                                     uint8_t *dst, size_t dst_cap, size_t *out_len);
+
+int32_t mcodec_trim_image(const uint8_t *src, size_t src_len,
+                          uint8_t fuzz, int32_t format,
+                          float quality, int32_t lossless,
+                          uint32_t max_side,
+                          mcodec_trim_rect_t *out_rect,
+                          uint8_t *dst, size_t dst_cap, size_t *out_len);
+
 #ifdef __cplusplus
 }
 #endif
